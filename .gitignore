@@ -1,0 +1,37 @@
+# Proprietary Sony vendor binaries & firmware dumps (NEVER commit)
+*.so
+*.bin
+*.apk
+*.sin
+*.img
+*.ext4
+vendor/
+firmware/
+extracted/
+
+# Audio test artifacts
+*.wav
+*.flac
+*.mp3
+*.aac
+*.m4a
+*.pcm
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build outputs
+build/
+out/
+dist/
+*.o
+*.a
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
