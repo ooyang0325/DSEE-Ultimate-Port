@@ -6,17 +6,41 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .drx_srdn import SrdnWeights
+from .drx_srdn import SrdnWeights, build_band_matrices
 from .libnn import (
     CReLULayer,
     ConvolutionLayer,
     DeltaLayer,
+    DsxParamContainer,
     EltWiseLayer,
     LinearRegressionLayer,
     ResDelayLayer,
     SequentialModel,
     StandardizingLayer,
 )
+
+
+def _overlap_add_50pct_torch(frames: torch.Tensor, win_sq: torch.Tensor, hop: int, out_len: int) -> torch.Tensor:
+    """Zero-loop vectorized 50%-overlap ISTFT overlap-add on GPU/CPU."""
+    n_fft = frames.shape[2]
+    even = frames[:, 0::2, :]
+    odd = frames[:, 1::2, :]
+
+    out = torch.zeros((2, out_len), dtype=torch.float32, device=frames.device)
+    win_sum = torch.zeros(out_len, dtype=torch.float32, device=frames.device)
+
+    n_even = even.shape[1]
+    if n_even > 0:
+        out[:, : n_even * n_fft] += even.reshape(2, n_even * n_fft)
+        win_sum[: n_even * n_fft] += win_sq.repeat(n_even)
+
+    n_odd = odd.shape[1]
+    if n_odd > 0:
+        out[:, hop : hop + n_odd * n_fft] += odd.reshape(2, n_odd * n_fft)
+        win_sum[hop : hop + n_odd * n_fft] += win_sq.repeat(n_odd)
+
+    out = out / torch.clamp(win_sum, min=1e-6).unsqueeze(0)
+    return out.transpose(0, 1)
 
 
 class TorchSequentialModel:
@@ -90,11 +114,9 @@ class TorchSequentialModel:
                 op["fifo"] = None
 
     @torch.inference_mode()
-    def process(self, x: np.ndarray) -> np.ndarray:
-        """Run forward pass on (C, T, F) float32 numpy array using GPU/accelerator."""
-        cur: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = torch.from_numpy(
-            np.asarray(x, dtype=np.float32)
-        ).to(self.device)
+    def process_tensor(self, x: torch.Tensor) -> torch.Tensor:
+        """Device-resident forward pass on (C, T, F) float32 tensor."""
+        cur: torch.Tensor | tuple[torch.Tensor, torch.Tensor] = x
         tagged: dict[int, torch.Tensor] = {}
 
         for op in self._ops:
@@ -126,7 +148,6 @@ class TorchSequentialModel:
                     op["hist"] = buf[:, -hl:, :].clone()
                 else:
                     buf = cur
-                # (C, T_buf, F) -> (C, F, T_buf) for F.conv1d -> (C, out_ch, T_out) -> (C, T_out, out_ch)
                 y = F.conv1d(buf.transpose(1, 2), op["weight"], op["bias"], stride=op["stride"])
                 cur = y.transpose(1, 2)
 
@@ -162,11 +183,17 @@ class TorchSequentialModel:
                 tagged[op["tag"]] = cur
 
         assert isinstance(cur, torch.Tensor)
-        return cur.detach().cpu().numpy()
+        return cur
+
+    @torch.inference_mode()
+    def process(self, x: np.ndarray) -> np.ndarray:
+        """Run forward pass on (C, T, F) float32 numpy array using GPU/accelerator."""
+        t_in = torch.from_numpy(np.asarray(x, dtype=np.float32)).to(self.device)
+        return self.process_tensor(t_in).detach().cpu().numpy()
 
 
 class TorchDrxSrdnEngine:
-    """Batched GPU/Accelerator SRDN DenseNet engine (CUDA / MPS / XPU / CPU)."""
+    """100% device-resident STFT + SRDN DenseNet + ISTFT engine (CUDA / MPS / XPU / CPU)."""
 
     def __init__(
         self,
@@ -179,34 +206,31 @@ class TorchDrxSrdnEngine:
         self.fft_size = fft_size
         self.hop = fft_size // 2
         self.strength = float(strength)
-        self.window = np.hanning(fft_size).astype(np.float32)
 
-        edges = np.unique(np.round(np.geomspace(1, fft_size // 2 + 1, 38)).astype(np.int32))
-        if len(edges) < 38:
-            edges = np.linspace(0, fft_size // 2 + 1, 38, dtype=np.int32)
-        self.band_edges = edges
+        win_np = np.hanning(fft_size).astype(np.float32)
+        self.window = torch.from_numpy(win_np).to(self.device)
+        self.win_sq = self.window * self.window
 
-        # Upload weights to accelerator once
-        self.w1 = torch.from_numpy(weights.srdn1st_w[:, None, :]).to(self.device)  # (16, 1, 6)
-        self.b1 = torch.from_numpy(weights.srdn1st_b).to(self.device)  # (16,)
-        self.blocks: list[list[tuple[torch.Tensor, torch.Tensor]]] = []
-        for blk in weights.dense_blocks:
-            self.blocks.append(
-                [
-                    (torch.from_numpy(w).to(self.device), torch.from_numpy(b).to(self.device))
-                    for w, b in zip(blk.weights, blk.biases)
-                ]
-            )
-        self.w_out = torch.from_numpy(weights.srdnout_w).to(self.device)  # (36, 288, 7)
-        self.b_out = torch.from_numpy(weights.srdnout_b).to(self.device)  # (36,)
+        _, pool_mat, expand_mat = build_band_matrices(fft_size)
+        self.pool_mat_t = torch.from_numpy(pool_mat.T.copy()).to(self.device)
+        self.expand_mat = torch.from_numpy(expand_mat).to(self.device)
+        uncov = (np.sum(expand_mat, axis=0) == 0.0).astype(np.float32)
+        self.uncovered = torch.from_numpy(uncov).to(self.device)
+
+        self.w1 = torch.from_numpy(weights.srdn1st_w[:, None, :]).to(self.device)
+        self.b1 = torch.from_numpy(weights.srdn1st_b).to(self.device)
+        self.blocks: list[list[tuple[torch.Tensor, torch.Tensor]]] = [
+            [(torch.from_numpy(w).to(self.device), torch.from_numpy(b).to(self.device)) for w, b in zip(blk.weights, blk.biases)]
+            for blk in weights.dense_blocks
+        ]
+        self.w_out = torch.from_numpy(weights.srdnout_w).to(self.device)
+        self.b_out = torch.from_numpy(weights.srdnout_b).to(self.device)
 
     @torch.inference_mode()
-    def infer_band_gains_batch(self, bands_b37: np.ndarray) -> np.ndarray:
-        """Batched SRDN DenseNet inference on (N, 37) float32 -> (N, 36) float32."""
-        x = torch.from_numpy(np.asarray(bands_b37, dtype=np.float32)).to(self.device)  # (N, 37)
-        x_pad = F.pad(x.unsqueeze(1), (2, 3), mode="replicate")  # (N, 1, 42)
-        h0 = F.conv1d(x_pad, self.w1, self.b1)  # (N, 16, 37)
-        feat_init = torch.cat([F.relu(h0), F.relu(-h0)], dim=1)  # (N, 32, 37)
+    def _infer_gains_tensor(self, x: torch.Tensor) -> torch.Tensor:
+        x_pad = F.pad(x.unsqueeze(1), (2, 3), mode="replicate")
+        h0 = F.conv1d(x_pad, self.w1, self.b1)
+        feat_init = torch.cat([F.relu(h0), F.relu(-h0)], dim=1)
 
         all_feats = [feat_init]
         cur = feat_init
@@ -215,71 +239,168 @@ class TorchDrxSrdnEngine:
             blk_outs: list[torch.Tensor] = []
             for w, b in blk:
                 acc_pad = F.pad(acc, (2, 3), mode="replicate")
-                y = F.conv1d(acc_pad, w, b)  # (N, 8, 37)
-                y_c = torch.cat([F.relu(y), F.relu(-y)], dim=1)  # (N, 16, 37)
+                y = F.conv1d(acc_pad, w, b)
+                y_c = torch.cat([F.relu(y), F.relu(-y)], dim=1)
                 blk_outs.append(y_c)
                 acc = torch.cat([acc, y_c], dim=1)
-            blk_cat = torch.cat(blk_outs, dim=1)  # (N, 64, 37)
+            blk_cat = torch.cat(blk_outs, dim=1)
             all_feats.append(blk_cat)
             cur = blk_cat
 
-        concat_288 = torch.cat(all_feats, dim=1)  # (N, 288, 37)
-        c_pad = F.pad(concat_288, (3, 3), mode="replicate")  # (N, 288, 43)
-        # Unfold 7-tap windows for bins 0..35: (N, 288, 36, 7)
+        concat_288 = torch.cat(all_feats, dim=1)
+        c_pad = F.pad(concat_288, (3, 3), mode="replicate")
         windows = c_pad.unfold(dimension=2, size=7, step=1)[:, :, :36, :]
-        # Contract over (288, 7) per output bin: (N, 36)
-        out = torch.einsum("ncbk,bck->nb", windows, self.w_out) + self.b_out
-        return out.detach().cpu().numpy()
+        return torch.einsum("ncbk,bck->nb", windows, self.w_out) + self.b_out
 
-    def process(self, pcm_f32: np.ndarray) -> tuple[np.ndarray, dict[str, float]]:
-        x = np.asarray(pcm_f32, dtype=np.float32)
-        if x.ndim != 2 or x.shape[1] != 2:
-            raise ValueError(f"Expected (N, 2) stereo float32, got {x.shape}")
+    @torch.inference_mode()
+    def infer_band_gains_batch(self, bands_b37: np.ndarray) -> np.ndarray:
+        x = torch.from_numpy(np.asarray(bands_b37, dtype=np.float32)).to(self.device)
+        return self._infer_gains_tensor(x).detach().cpu().numpy()
 
+    @torch.inference_mode()
+    def process_tensor(self, x: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
         n_samples = x.shape[0]
         pad_tail = (self.hop - (n_samples % self.hop)) % self.hop + self.fft_size
-        x_pad = np.pad(x, ((self.hop, pad_tail), (0, 0)), mode="constant")
-        n_frames = (x_pad.shape[0] - self.fft_size) // self.hop + 1
+        x_pad = F.pad(x.transpose(0, 1), (self.hop, pad_tail))
 
-        # Build all STFT frames for both channels at once
-        specs = np.empty((2, n_frames, self.fft_size // 2 + 1), dtype=np.complex64)
-        bands_all = np.empty((2 * n_frames, 37), dtype=np.float32)
-        for fi in range(n_frames):
-            s = fi * self.hop
-            for ch in range(2):
-                sp = np.fft.rfft(x_pad[s : s + self.fft_size, ch] * self.window)
-                specs[ch, fi] = sp
-                mag = np.abs(sp)
-                row = ch * n_frames + fi
-                for b in range(37):
-                    lo, hi = int(self.band_edges[b]), int(self.band_edges[b + 1])
-                    hi = max(hi, lo + 1)
-                    bands_all[row, b] = np.log10(float(np.mean(mag[lo:hi])) + 1e-7)
+        frames = x_pad.unfold(dimension=1, size=self.fft_size, step=self.hop)
+        n_frames = frames.shape[1]
 
-        # Single batched GPU call across all (2 * n_frames) frames!
-        raw_gains_all = self.infer_band_gains_batch(bands_all)  # (2*n_frames, 36)
-        db_deltas = np.tanh(raw_gains_all * 0.25) * 3.0 * self.strength
-        lin_gains = np.power(10.0, db_deltas / 20.0).astype(np.float32)
+        specs = torch.fft.rfft(frames * self.window, dim=-1)
+        mag = specs.abs()
 
-        out = np.zeros_like(x_pad)
-        win_sum = np.zeros(x_pad.shape[0], dtype=np.float32)
-        for fi in range(n_frames):
-            s = fi * self.hop
-            e = s + self.fft_size
-            win_sum[s:e] += self.window * self.window
-            for ch in range(2):
-                row = ch * n_frames + fi
-                gain_curve = np.ones(self.fft_size // 2 + 1, dtype=np.float32)
-                for b in range(36):
-                    lo, hi = int(self.band_edges[b]), int(self.band_edges[b + 1])
-                    gain_curve[lo:hi] = lin_gains[row, b]
-                recon = np.fft.irfft(specs[ch, fi] * gain_curve, n=self.fft_size).astype(np.float32) * self.window
-                out[s:e, ch] += recon
+        bands_all = torch.log10(torch.matmul(mag.reshape(2 * n_frames, -1), self.pool_mat_t) + 1e-7)
+        raw_gains = self._infer_gains_tensor(bands_all)
+        db_deltas = torch.tanh(raw_gains * 0.25) * (3.0 * self.strength)
+        lin_gains = torch.pow(10.0, db_deltas / 20.0)
 
-        valid = win_sum > 1e-6
-        out[valid] /= win_sum[valid, None]
-        result = np.clip(out[self.hop : self.hop + n_samples], -1.0, 1.0)
+        gain_curves = (torch.matmul(lin_gains, self.expand_mat) + self.uncovered).reshape(2, n_frames, -1)
+        recon = torch.fft.irfft(specs * gain_curves, n=self.fft_size, dim=-1) * self.window
+
+        out_full = _overlap_add_50pct_torch(recon, self.win_sq, self.hop, x_pad.shape[1])
+        result = torch.clamp(out_full[self.hop : self.hop + n_samples], -1.0, 1.0)
         return result, {
             "frames": float(n_frames),
-            "mean_abs_db_delta": float(np.mean(np.abs(db_deltas))),
+            "mean_abs_db_delta": float(db_deltas.abs().mean().item()),
         }
+
+    @torch.inference_mode()
+    def process(self, pcm_f32: np.ndarray) -> tuple[np.ndarray, dict[str, float]]:
+        x = torch.from_numpy(np.asarray(pcm_f32, dtype=np.float32)).to(self.device)
+        res, stats = self.process_tensor(x)
+        return res.detach().cpu().numpy(), stats
+
+
+class TorchDsxV2Engine:
+    """100% device-resident DSX v2 STFT + libnn AI + spectral excitation + ISTFT engine."""
+
+    def __init__(
+        self,
+        dsx: DsxParamContainer,
+        env_runner: TorchSequentialModel,
+        hp_runner: TorchSequentialModel | None,
+        *,
+        device: str | torch.device,
+        ratio: int,
+        cutoff_band: int,
+        dsx_mix: float,
+    ) -> None:
+        self.dsx = dsx
+        self.env_runner = env_runner
+        self.hp_runner = hp_runner
+        self.device = torch.device(device)
+        self.ratio = ratio
+        self.cutoff_band = cutoff_band
+        self.dsx_mix = float(dsx_mix)
+
+        self.n_fft_in = 512
+        self.hop_in = 256
+        self.n_fft_out = self.n_fft_in * ratio
+        self.hop_out = self.hop_in * ratio
+        self.win_in = torch.from_numpy(np.hanning(self.n_fft_in).astype(np.float32)).to(self.device)
+        self.win_out = torch.from_numpy(np.hanning(self.n_fft_out).astype(np.float32)).to(self.device)
+        self.win_out_sq = self.win_out * self.win_out
+
+    @torch.inference_mode()
+    def process_tensor(self, pcm48: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
+        n_samples = pcm48.shape[0]
+        bins_per_band = 16
+        n_bands_48k = 16
+        pad_tail = (self.hop_in - (n_samples % self.hop_in)) % self.hop_in + self.n_fft_in
+        x_pad = F.pad(pcm48.transpose(0, 1), (self.hop_in, pad_tail))
+
+        frames = x_pad.unfold(dimension=1, size=self.n_fft_in, step=self.hop_in)
+        n_frames = frames.shape[1]
+
+        specs = torch.fft.rfft(frames * self.win_in, dim=-1)
+        floor_db = float(self.dsx.env_params[2])
+        sp8 = specs[:, :, : 8 * bins_per_band]
+        mag2_8 = (sp8.real.square() + sp8.imag.square()).reshape(2, n_frames, 8, bins_per_band).mean(dim=-1)
+        mag2_8 = mag2_8 / float(self.n_fft_in * self.n_fft_in)
+        feats_db = torch.clamp(10.0 * torch.log10(mag2_8 + 1e-12), min=floor_db)
+
+        self.env_runner.reset()
+        pred_env_db = self.env_runner.process_tensor(feats_db)
+        if self.dsx.env_delay > 0 and n_frames > self.dsx.env_delay:
+            d = self.dsx.env_delay
+            pred_env_db = torch.cat([pred_env_db[:, d:, :], pred_env_db[:, -1:, :].expand(-1, d, -1)], dim=1)
+
+        pred_hp_db: torch.Tensor | None = None
+        if self.ratio > 1 and self.hp_runner is not None:
+            self.hp_runner.reset()
+            pred_hp_db = self.hp_runner.process_tensor(feats_db)
+
+        sp_out = torch.zeros((2, n_frames, self.n_fft_out // 2 + 1), dtype=specs.dtype, device=self.device)
+        sp_out[:, :, : self.n_fft_in // 2 + 1] = specs * float(self.ratio)
+
+        scale_factor = float(self.n_fft_in * self.ratio) * self.dsx_mix
+        n_pred = pred_env_db.shape[2]
+        for k in range(n_pred):
+            target_band = self.cutoff_band + k
+            if target_band >= n_bands_48k:
+                break
+            t_lo = target_band * bins_per_band
+            t_hi = t_lo + bins_per_band
+            src_band = max(2, self.cutoff_band - 1 - (k % max(1, self.cutoff_band - 3)))
+            s_lo = src_band * bins_per_band
+            s_hi = s_lo + bins_per_band
+            exc = specs[:, :, s_lo:s_hi]
+            exc_rms = torch.sqrt((exc.real.square() + exc.imag.square()).mean(dim=-1, keepdim=True) + 1e-12)
+            target_db = torch.clamp(pred_env_db[:, :, k : k + 1], min=floor_db, max=0.0)
+            target_rms = torch.pow(10.0, target_db / 20.0) * scale_factor
+            sp_out[:, :, t_lo:t_hi] = sp_out[:, :, t_lo:t_hi] + exc * (target_rms / exc_rms)
+
+        if pred_hp_db is not None and self.ratio > 1:
+            hp_floor = float(self.dsx.high_pow_params[2]) if self.dsx.high_pow_params else -120.0
+            for k in range(pred_hp_db.shape[2]):
+                t_lo = (n_bands_48k + k) * bins_per_band
+                t_hi = t_lo + bins_per_band
+                if t_hi > sp_out.shape[2]:
+                    break
+                src_band = max(3, self.cutoff_band - 2 - k)
+                s_lo = src_band * bins_per_band
+                s_hi = s_lo + bins_per_band
+                exc = specs[:, :, s_lo:s_hi]
+                exc_rms = torch.sqrt((exc.real.square() + exc.imag.square()).mean(dim=-1, keepdim=True) + 1e-12)
+                target_db = torch.clamp(pred_hp_db[:, :, k : k + 1], min=hp_floor, max=-12.0)
+                target_rms = torch.pow(10.0, target_db / 20.0) * scale_factor
+                sp_out[:, :, t_lo:t_hi] = exc * (target_rms / exc_rms)
+
+        recon = torch.fft.irfft(sp_out, n=self.n_fft_out, dim=-1) * self.win_out
+        out_len = (n_frames - 1) * self.hop_out + self.n_fft_out
+        y_out = _overlap_add_50pct_torch(recon, self.win_out_sq, self.hop_out, out_len)
+        out_samples = n_samples * self.ratio
+        result = torch.clamp(y_out[self.hop_out : self.hop_out + out_samples], -1.0, 1.0)
+        stats = {
+            "env_model_idx": float(self.cutoff_band - 8),
+            "env_pred_mean_db": float(pred_env_db.mean().item()),
+            "env_pred_max_db": float(pred_env_db.max().item()),
+            "hp_pred_mean_db": float(pred_hp_db.mean().item()) if pred_hp_db is not None else float("nan"),
+        }
+        return result, stats
+
+    @torch.inference_mode()
+    def process(self, pcm48_np: np.ndarray) -> tuple[np.ndarray, dict[str, float]]:
+        t_in = torch.from_numpy(np.asarray(pcm48_np, dtype=np.float32)).to(self.device)
+        res, stats = self.process_tensor(t_in)
+        return res.detach().cpu().numpy(), stats
