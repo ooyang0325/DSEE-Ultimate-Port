@@ -24,15 +24,45 @@ EXPECTED_ASSETS: dict[str, tuple[int, str, str]] = {
         "dfc87d4b071c8b6a295690daefc2df889e827c393ae0411d54bcd14d5d3956f4",
         "/vendor/etc/dsx_param_file.bin",
     ),
-    "DrangeparaPCM48.bin": (
+    "DrangeparaAAC64.bin": (
         426_576,
-        "a915e3899841af760e40a8f4325c3522356f178a68e2a462dde39680947cfe45",
-        "/vendor/etc/DrangeparaPCM48.bin",
+        "4452cf2604dfc802ddc9a9289cdfd2af03a9675d015a5dcf8bc6446744febc84",
+        "/vendor/etc/DrangeparaAAC64.bin",
     ),
     "DrangeparaAAC128.bin": (
         426_576,
         "6094fc762f13976c6c1816e4c73dd3a4ef7e6bdec1011971f4a331639f25e48d",
         "/vendor/etc/DrangeparaAAC128.bin",
+    ),
+    "DrangeparaAAC256.bin": (
+        426_576,
+        "f39d91152c820d666416b2e2b3dd9b4e2eea8bdbec0da9b3a82399e5ae95ad7f",
+        "/vendor/etc/DrangeparaAAC256.bin",
+    ),
+    "DrangeparaMP3_128.bin": (
+        426_576,
+        "ebd94f7abcd86ecd5d97810b114890c177ce02b8e2bb2c3c92415665d7323aaf",
+        "/vendor/etc/DrangeparaMP3_128.bin",
+    ),
+    "DrangeparaMP3_160.bin": (
+        426_576,
+        "4209df6dc9e3fb86b1322f6223faf62d97fd02ad1f7f65fb85159c7d7700bff0",
+        "/vendor/etc/DrangeparaMP3_160.bin",
+    ),
+    "DrangeparaMP3_192.bin": (
+        426_576,
+        "7b8da318ebf14b7d0672c453ac22f9ba9313eba264b2daea9985f2676c8b6114",
+        "/vendor/etc/DrangeparaMP3_192.bin",
+    ),
+    "DrangeparaPCM441.bin": (
+        426_576,
+        "552984320b2c131bbb8bf9d4bc52c058afb22b389888f2dfbfa1265de43e9a4b",
+        "/vendor/etc/DrangeparaPCM441.bin",
+    ),
+    "DrangeparaPCM48.bin": (
+        426_576,
+        "a915e3899841af760e40a8f4325c3522356f178a68e2a462dde39680947cfe45",
+        "/vendor/etc/DrangeparaPCM48.bin",
     ),
     "audio_effects.xml": (
         6_622,
