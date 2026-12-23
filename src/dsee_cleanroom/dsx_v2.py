@@ -8,8 +8,9 @@ from pathlib import Path
 
 import numpy as np
 
+from .backends import AcceleratorInfo, select_backend
 from .drx_srdn import DrxSrdnEngine, load_drangepara_file
-from .libnn import DsxParamContainer, load_dsx_param_file
+from .libnn import DsxParamContainer, SequentialModel, load_dsx_param_file
 
 
 @dataclass
@@ -22,6 +23,23 @@ class DseeConfig:
     emulate_xperia10iv_fread_bug: bool = False
     drx_strength: float = 1.0
     dsx_mix: float = 1.0
+    backend: str = "auto"  # 'auto', 'cuda', 'mps', 'xpu', 'mlx', 'directml', 'coreml', 'rocm', 'numpy', ...
+
+
+def _wrap_libnn_model(model: SequentialModel, accel: AcceleratorInfo):
+    if accel.runtime == "torch":
+        from .torch_backend import TorchSequentialModel
+
+        return TorchSequentialModel(model, device=accel.device)
+    if accel.runtime == "mlx":
+        from .mlx_backend import MlxSequentialModel
+
+        return MlxSequentialModel(model)
+    if accel.runtime == "onnxruntime":
+        from .ort_backend import OrtSequentialModel
+
+        return OrtSequentialModel(model, provider=accel.device)
+    return model
 
 
 class DseeUltimatePipeline:
@@ -41,14 +59,31 @@ class DseeUltimatePipeline:
         if not (8 <= self.config.cutoff_band <= 15):
             raise ValueError(f"cutoff_band must be in [8, 15], got {self.config.cutoff_band}")
 
+        self.accelerator: AcceleratorInfo = select_backend(self.config.backend)
         self.dsx: DsxParamContainer = load_dsx_param_file(dsx_param_path)
-        self.drx: DrxSrdnEngine | None = None
+        self._env_runner = _wrap_libnn_model(
+            self.dsx.env_models[self.config.cutoff_band - 8], self.accelerator
+        )
+        self._hp_runner = (
+            _wrap_libnn_model(self.dsx.high_pow_model, self.accelerator)
+            if self.dsx.high_pow_model is not None
+            else None
+        )
+
+        self.drx = None
         if self.config.enable_drx and drangepara_path is not None:
             weights = load_drangepara_file(
                 drangepara_path,
                 emulate_xperia10iv_fread_bug=self.config.emulate_xperia10iv_fread_bug,
             )
-            self.drx = DrxSrdnEngine(weights, strength=self.config.drx_strength)
+            if self.accelerator.runtime == "torch":
+                from .torch_backend import TorchDrxSrdnEngine
+
+                self.drx = TorchDrxSrdnEngine(
+                    weights, device=self.accelerator.device, strength=self.config.drx_strength
+                )
+            else:
+                self.drx = DrxSrdnEngine(weights, strength=self.config.drx_strength)
 
     def _run_dsx_v2(self, pcm48: np.ndarray) -> tuple[np.ndarray, dict[str, float]]:
         """Run DSX v2 subband analysis, libnn AI envelope inference, and synthesis."""
@@ -86,11 +121,10 @@ class DseeUltimatePipeline:
                     db = 10.0 * np.log10(p + 1e-12)
                     feats_db[ch, fi, b] = max(db, floor_db)
 
-        # 2. Run Sony libnn Envelope Model (Models 0..7)
+        # 2. Run Sony libnn Envelope Model (Models 0..7) on selected hardware accelerator
         model_idx = self.config.cutoff_band - 8
-        env_model = self.dsx.env_models[model_idx]
-        env_model.reset()
-        pred_env_db = env_model.process(feats_db)  # (2, n_frames, n_pred_bands)
+        self._env_runner.reset()
+        pred_env_db = self._env_runner.process(feats_db)  # (2, n_frames, n_pred_bands)
         # Compensate ResDelayLayer latency (env_delay = 12 frames)
         if self.dsx.env_delay > 0 and n_frames > self.dsx.env_delay:
             pred_env_db = np.concatenate(
@@ -100,9 +134,9 @@ class DseeUltimatePipeline:
 
         # 3. Run High-Pow Model (Model 8) when upsampling above 48 kHz
         pred_hp_db: np.ndarray | None = None
-        if ratio > 1 and self.dsx.high_pow_model is not None:
-            self.dsx.high_pow_model.reset()
-            pred_hp_db = self.dsx.high_pow_model.process(feats_db)  # (2, n_frames, 3)
+        if ratio > 1 and self._hp_runner is not None:
+            self._hp_runner.reset()
+            pred_hp_db = self._hp_runner.process(feats_db)  # (2, n_frames, 3)
 
         # 4. Spectral excitation & envelope shaping + upsampled ISTFT synthesis
         out_len = (n_frames - 1) * hop_out + n_fft_out

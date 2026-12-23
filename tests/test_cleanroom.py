@@ -16,8 +16,10 @@ from dsee_cleanroom import (
     DseeConfig,
     DseeUltimatePipeline,
     DrxSrdnEngine,
+    detect_accelerators,
     load_drangepara_file,
     load_dsx_param_file,
+    select_backend,
 )
 from dsee_cleanroom.cli import band_energy_db
 from dsee_cleanroom.libnn import CReLULayer, DeltaLayer, ResDelayLayer
@@ -138,6 +140,57 @@ class TestSonyWeightsExperiment(unittest.TestCase):
         # Verify real high-frequency bandwidth extension occurred
         self.assertGreater(out_hf, in_hf + 10.0)
         self.assertGreater(out_uhf, -110.0)
+
+    def test_gpu_backends_numerical_parity_with_numpy(self) -> None:
+        accels = detect_accelerators()
+        names = [a.name for a in accels]
+        print(f"\n[Detected Accelerators]: {names}")
+        self.assertIn("numpy", names)
+
+        dsx = load_dsx_param_file(DEFAULT_VENDOR_DIR / "dsx_param_file.bin")
+        rng = np.random.default_rng(123)
+        x = rng.uniform(-60.0, -10.0, size=(2, 32, 8)).astype(np.float32)
+
+        # Reference NumPy output for Envelope Model 1 & High-Pow Model 8
+        env_ref_model = dsx.env_models[1]
+        env_ref_model.reset()
+        y_env_ref = env_ref_model.process(x)
+        assert dsx.high_pow_model is not None
+        dsx.high_pow_model.reset()
+        y_hp_ref = dsx.high_pow_model.process(x)
+
+        # 1. Test PyTorch GPU/CPU backend parity (CUDA / MPS / XPU / CPU)
+        torch_accels = [a for a in accels if a.runtime == "torch"]
+        if torch_accels:
+            from dsee_cleanroom.torch_backend import TorchDrxSrdnEngine, TorchSequentialModel
+
+            acc = torch_accels[0]
+            t_env = TorchSequentialModel(env_ref_model, device=acc.device)
+            t_hp = TorchSequentialModel(dsx.high_pow_model, device=acc.device)
+            np.testing.assert_allclose(t_env.process(x), y_env_ref, atol=1e-4)
+            np.testing.assert_allclose(t_hp.process(x), y_hp_ref, atol=1e-4)
+
+            # Also verify batched GPU SRDN DenseNet matches NumPy DrxSrdnEngine
+            w = load_drangepara_file(DEFAULT_VENDOR_DIR / "DrangeparaAAC128.bin")
+            np_drx = DrxSrdnEngine(w)
+            t_drx = TorchDrxSrdnEngine(w, device=acc.device)
+            bands = rng.uniform(-4.0, -0.5, size=(4, 37)).astype(np.float32)
+            np_gains = np.stack([np_drx.infer_band_gains(bands[i]) for i in range(4)], axis=0)
+            t_gains = t_drx.infer_band_gains_batch(bands)
+            np.testing.assert_allclose(t_gains, np_gains, atol=1e-3)
+            print(f"  PyTorch ({acc.name} -> {acc.device}): libnn + SRDN parity OK")
+
+        # 2. Test ONNX Runtime GPU/CPU backend parity (CoreML / DirectML / CUDA / CPU)
+        ort_accels = [a for a in accels if a.runtime == "onnxruntime"]
+        if ort_accels:
+            from dsee_cleanroom.ort_backend import OrtSequentialModel
+
+            acc = ort_accels[0]
+            o_env = OrtSequentialModel(env_ref_model, provider=acc.device)
+            o_hp = OrtSequentialModel(dsx.high_pow_model, provider=acc.device)
+            np.testing.assert_allclose(o_env.process(x), y_env_ref, atol=1e-4)
+            np.testing.assert_allclose(o_hp.process(x), y_hp_ref, atol=1e-4)
+            print(f"  ONNX Runtime ({acc.name} -> {acc.device}): opset-17 libnn parity OK")
 
 
 if __name__ == "__main__":

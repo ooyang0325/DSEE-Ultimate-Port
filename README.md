@@ -11,6 +11,30 @@ Clean-room reverse engineering documentation, binary format parsers (topology/me
   - `02_dsx_and_libnn_spec.md` — DSX v2 DSP pipeline, `libnn` `SequentialModel` layers, and `dsx_param_file.bin` container/topology
   - `03_drx_and_srdn_spec.md` — DRX dynamic-range restoration, SRDN DenseNet architecture, and `Drangepara*.bin` float32 layout
   - `04_audio_hal_lifecycle.md` — `audio.primary.holi.so` DSEE HAL integration, persistence, and error handling
+- `src/dsee_cleanroom/` — Route B cross-platform Clean-Room DSP + NN engine:
+  - `backends.py` — Unified accelerator detection & auto-selection (`cuda`, `mps`, `xpu`, `mlx`, `coreml`, `directml`, `rocm`, `openvino`, `qnn`, `nnapi`, `torch-cpu`, `ort-cpu`, `numpy`)
+  - `libnn.py` — Exact `v\x02` `SequentialModel` loader & stateful streaming reference engine
+  - `torch_backend.py` — PyTorch GPU/accelerator backend (**NVIDIA CUDA**, **AMD ROCm**, **Apple Silicon MPS**, **Intel XPU**, CPU)
+  - `ort_backend.py` — Standard ONNX opset-17 graph exporter & ONNX Runtime backend (**Apple CoreML GPU/ANE**, **Windows DirectML**, **TensorRT/CUDA**, **ROCm**, **OpenVINO**, **QNN**, **NNAPI**) + macOS/iOS `.mlpackage` CoreML export helper
+  - `mlx_backend.py` — Apple Silicon **MLX** unified-memory GPU backend (macOS)
+  - `drx_srdn.py` — STFT-domain SRDN DenseNet engine loading all 426,576 bytes of `Drangepara*.bin`
+  - `dsx_v2.py` — DSX v2 subband analysis, AI envelope + High-Pow inference, spectral excitation, and 48/96/192 kHz synthesis
+  - `cli.py` — Offline WAV-to-WAV processor, `--list-backends`, and `--export-onnx-dir`
+- `metal/dsee_kernels.metal` — Clean-room Apple Metal Shading Language (MSL) compute shaders for native **iOS / macOS** GPU integration
+
+## Cross-Platform Hardware Acceleration Support
+
+| Platform / Hardware | Backend Selector | Runtime / API |
+|---|---|---|
+| **Apple macOS (Apple Silicon)** | `mps` / `mlx` / `coreml` | PyTorch Metal MPS, Apple MLX, ONNX Runtime CoreML, or `metal/dsee_kernels.metal` |
+| **Apple iOS / iPadOS** | `coreml` / native Metal | Export `.onnx` / `.mlpackage` (`CoreMLExecutionProvider` / Apple GPU + ANE) or compile `metal/dsee_kernels.metal` |
+| **NVIDIA GPU (Windows / Linux)** | `cuda` / `tensorrt` / `ort-cuda` | PyTorch CUDA or ONNX Runtime TensorRT/CUDA |
+| **AMD GPU (Linux / Windows)** | `rocm` / `directml` | PyTorch ROCm (HIP) or ONNX Runtime ROCm / DirectML |
+| **Intel GPU / NPU** | `xpu` / `openvino` / `directml` | PyTorch XPU, OpenVINO, or DirectML |
+| **Windows Any-GPU (AMD/Intel/NVIDIA/Qualcomm)** | `directml` | ONNX Runtime `DmlExecutionProvider` |
+| **Android / Edge NPU** | `qnn` / `nnapi` | ONNX Runtime QNN (Hexagon/Adreno) or NNAPI |
+| **Any CPU (Fallback)** | `torch-cpu` / `ort-cpu` / `numpy` | Portable float32 fallback |
+- `tests/test_cleanroom.py` — Unit tests and local Sony-weight 192 kHz verification experiment
 - `tools/` — Local analysis & verification scripts:
   - `verify_vendor_assets.py` — Verifies SHA-256 checksums of externally supplied Xperia 10 IV vendor files
   - `arm64_disasm.py` — Capstone + pyelftools AArch64 ELF disassembler with symbol, PLT, string, and float literal resolution
@@ -19,6 +43,16 @@ Clean-room reverse engineering documentation, binary format parsers (topology/me
 ## Quick Start
 
 ```powershell
+# Verify externally supplied local vendor assets
 python tools\verify_vendor_assets.py "C:\path\to\xperia10iv"
+
+# Inspect dsx_param_file.bin topology (no weights dumped)
 python tools\parse_dsx_params.py "C:\path\to\xperia10iv\dsx_param_file.bin"
+
+# Run Clean-Room tests & real-weight 192 kHz experiment
+python -m unittest tests\test_cleanroom.py -v
+
+# Process a 48 kHz WAV file to 192 kHz PCM32 WAV using local weights
+$env:PYTHONPATH = "src"
+python -m dsee_cleanroom.cli --dsx-param "C:\path\to\xperia10iv\dsx_param_file.bin" --drangepara "C:\path\to\xperia10iv\DrangeparaAAC128.bin" --input in_48k.wav --output out_192k.wav --output-rate 192000
 ```
