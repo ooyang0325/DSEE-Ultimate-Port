@@ -36,6 +36,7 @@ Clean-room reverse engineering documentation, binary format parsers (topology/me
 | **Any CPU (Fallback)** | `torch-cpu` / `ort-cpu` / `numpy` | Portable float32 fallback |
 - `tests/test_cleanroom.py` — Unit tests and local Sony-weight 192 kHz verification experiment
 - `tools/` — Local analysis & verification scripts:
+  - `fetch_weights.py` — Interactive `gh` OAuth downloader that fetches your own `.bin` weights from your private GitHub Release into gitignored `vendor/` and verifies SHA-256 checksums
   - `verify_vendor_assets.py` — Verifies SHA-256 checksums of externally supplied Xperia 10 IV vendor files
   - `arm64_disasm.py` — Capstone + pyelftools AArch64 ELF disassembler with symbol, PLT, string, and float literal resolution
   - `parse_dsx_params.py` — Topology-only parser for `dsx_param_file.bin` (outputs structure and layer shapes without dumping weights)
@@ -43,8 +44,12 @@ Clean-room reverse engineering documentation, binary format parsers (topology/me
 ## Quick Start
 
 ```powershell
+# (Optional) Fetch weights from your own PRIVATE GitHub Release via interactive `gh` OAuth
+python tools\fetch_weights.py --setup-help
+python tools\fetch_weights.py --repo ooyang0325/dsee-weights-private --account ooyang0325 --tag v1
+
 # Verify externally supplied local vendor assets
-python tools\verify_vendor_assets.py "C:\path\to\xperia10iv"
+python tools\verify_vendor_assets.py "vendor"
 
 # Inspect dsx_param_file.bin topology (no weights dumped)
 python tools\parse_dsx_params.py "C:\path\to\xperia10iv\dsx_param_file.bin"
