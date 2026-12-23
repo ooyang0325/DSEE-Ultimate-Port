@@ -19,7 +19,10 @@ from dsee_cleanroom import (
     detect_accelerators,
     load_drangepara_file,
     load_dsx_param_file,
+    resolve_weights,
     select_backend,
+    select_cutoff_band,
+    select_drangepara_filename,
 )
 from dsee_cleanroom.cli import band_energy_db
 from dsee_cleanroom.libnn import CReLULayer, DeltaLayer, ResDelayLayer
@@ -57,6 +60,36 @@ class TestLibnnOperators(unittest.TestCase):
         d_out = delay.forward(seq)
         np.testing.assert_allclose(d_out[:, :2, :], 0.0)
         np.testing.assert_allclose(d_out[:, 2:, :], seq[:, :3, :])
+
+    def test_auto_weight_selector_rules(self) -> None:
+        # AAC thresholds matching SonyDseeHx::SonyDseeHx (0x01631c..0x016468)
+        self.assertEqual(select_drangepara_filename("aac", 64_000), "DrangeparaAAC64.bin")
+        self.assertEqual(select_drangepara_filename("m4a", 128_000), "DrangeparaAAC128.bin")
+        self.assertEqual(select_drangepara_filename("aac", 256_000), "DrangeparaAAC256.bin")
+        self.assertEqual(select_drangepara_filename("aac", None), "DrangeparaAAC256.bin")
+        # Opus
+        self.assertEqual(select_drangepara_filename("opus", 96_000), "DrangeparaAAC128.bin")
+        # MP3 thresholds
+        self.assertEqual(select_drangepara_filename("mp3", 128_000), "DrangeparaMP3_128.bin")
+        self.assertEqual(select_drangepara_filename("mp3", 160_000), "DrangeparaMP3_160.bin")
+        self.assertEqual(select_drangepara_filename("mp3", 192_000), "DrangeparaMP3_192.bin")
+        self.assertEqual(select_drangepara_filename("mp3", 320_000), "DrangeparaMP3_192.bin")
+        self.assertEqual(select_drangepara_filename("mp3", None), "DrangeparaMP3_192.bin")
+        # PCM / lossless sample rates
+        self.assertEqual(select_drangepara_filename("pcm", None, 44_100), "DrangeparaPCM441.bin")
+        self.assertEqual(select_drangepara_filename("flac", None, 48_000), "DrangeparaPCM48.bin")
+        # Cutoff bands
+        self.assertEqual(select_cutoff_band("aac", 64_000), 8)
+        self.assertEqual(select_cutoff_band("aac", 128_000), 9)
+        self.assertEqual(select_cutoff_band("mp3", 160_000), 10)
+        self.assertEqual(select_cutoff_band("pcm"), 14)
+
+        if (DEFAULT_VENDOR_DIR / "dsx_param_file.bin").is_file():
+            sel = resolve_weights(DEFAULT_VENDOR_DIR, codec="aac", bitrate_bps=128_000, sample_rate=48_000)
+            self.assertEqual(sel.drangepara_filename, "DrangeparaAAC128.bin")
+            self.assertFalse(sel.fallback_used)
+            sel_fb = resolve_weights(DEFAULT_VENDOR_DIR, codec="mp3", bitrate_bps=160_000, sample_rate=48_000)
+            self.assertTrue(sel_fb.drangepara_path.is_file())
 
 
 @unittest.skipUnless((DEFAULT_VENDOR_DIR / "dsx_param_file.bin").is_file(), "Local Sony vendor weights not found")

@@ -12,6 +12,7 @@ import numpy as np
 from .backends import detect_accelerators
 from .dsx_v2 import DseeConfig, DseeUltimatePipeline, read_wav_stereo_f32, write_wav_pcm32
 from .libnn import load_dsx_param_file
+from .weight_selector import resolve_weights
 
 
 def band_energy_db(pcm: np.ndarray, sr: int, f_lo: float, f_hi: float) -> float:
@@ -33,12 +34,15 @@ def main(argv: list[str] | None = None) -> int:
         default="auto",
         help="Accelerator: auto, cuda, mps, xpu, mlx, coreml, directml, rocm, openvino, qnn, nnapi, torch-cpu, ort-cpu, numpy",
     )
-    parser.add_argument("--dsx-param", type=Path, help="Path to local dsx_param_file.bin")
-    parser.add_argument("--drangepara", type=Path, default=None, help="Path to local Drangepara*.bin")
+    parser.add_argument("--weights-dir", type=Path, default=None, help="Directory with dsx_param_file.bin & Drangepara*.bin (auto-selects weight)")
+    parser.add_argument("--dsx-param", type=Path, help="Explicit path to local dsx_param_file.bin")
+    parser.add_argument("--drangepara", type=Path, default=None, help="Explicit path to local Drangepara*.bin")
+    parser.add_argument("--codec", default="auto", help="Source codec hint: auto, aac, mp3, opus, pcm, flac (used with --weights-dir)")
+    parser.add_argument("--bitrate", type=int, default=None, help="Source bitrate in bps (e.g. 128000, used with --weights-dir)")
     parser.add_argument("--input", type=Path, help="Input 48 kHz WAV file")
     parser.add_argument("--output", type=Path, help="Output 32-bit PCM WAV file")
     parser.add_argument("--output-rate", type=int, choices=[48000, 96000, 192000], default=192000)
-    parser.add_argument("--cutoff-band", type=int, default=9, help="Source cutoff band 8..15 (default 9 = 13.5 kHz)")
+    parser.add_argument("--cutoff-band", type=int, default=None, help="Override source cutoff band 8..15 (auto-selected if omitted)")
     parser.add_argument("--emulate-xperia-bug", action="store_true", help="Emulate Xperia 10 IV 1/4 Drangepara fread bug")
     parser.add_argument("--export-onnx-dir", type=Path, default=None, help="Export all 9 libnn models to ONNX files")
     args = parser.parse_args(argv)
@@ -50,11 +54,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.export_onnx_dir is not None:
-        if args.dsx_param is None:
-            parser.error("--export-onnx-dir requires --dsx-param")
+        dsx_p = args.dsx_param or (args.weights_dir / "dsx_param_file.bin" if args.weights_dir else None)
+        if dsx_p is None:
+            parser.error("--export-onnx-dir requires --dsx-param or --weights-dir")
         from .ort_backend import export_libnn_to_onnx
 
-        dsx = load_dsx_param_file(args.dsx_param)
+        dsx = load_dsx_param_file(dsx_p)
         for idx, m in enumerate(dsx.env_models):
             out_f = export_libnn_to_onnx(m, args.export_onnx_dir / f"dsee_env_model_{idx}.onnx", f"dsee_env_{idx}")
             print(f"Exported {out_f}")
@@ -63,19 +68,42 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Exported {out_f}")
         return 0
 
-    if not (args.dsx_param and args.input and args.output):
-        parser.error("Processing requires --dsx-param, --input, and --output")
+    if not (args.input and args.output and (args.dsx_param or args.weights_dir)):
+        parser.error("Processing requires --input, --output, and either --weights-dir or --dsx-param")
 
     pcm_in, sr = read_wav_stereo_f32(args.input)
+
+    if args.weights_dir is not None:
+        sel = resolve_weights(
+            args.weights_dir,
+            input_path=args.input,
+            codec=args.codec,
+            bitrate_bps=args.bitrate,
+            sample_rate=sr,
+            cutoff_band=args.cutoff_band,
+        )
+        dsx_path = args.dsx_param or sel.dsx_param_path
+        dr_path = args.drangepara or sel.drangepara_path
+        cutoff_band = sel.cutoff_band
+        fb_note = " (fallback)" if sel.fallback_used else ""
+        print(
+            f"[auto-weight] codec={sel.codec}, bitrate={sel.bitrate_bps}, sr={sel.sample_rate} Hz "
+            f"-> {sel.drangepara_filename}{fb_note}, cutoff_band={cutoff_band}"
+        )
+    else:
+        dsx_path = args.dsx_param
+        dr_path = args.drangepara
+        cutoff_band = args.cutoff_band if args.cutoff_band is not None else 9
+
     cfg = DseeConfig(
         input_rate=sr,
         output_rate=args.output_rate,
-        cutoff_band=args.cutoff_band,
-        enable_drx=args.drangepara is not None,
+        cutoff_band=cutoff_band,
+        enable_drx=dr_path is not None,
         emulate_xperia10iv_fread_bug=args.emulate_xperia_bug,
         backend=args.backend,
     )
-    pipe = DseeUltimatePipeline(args.dsx_param, args.drangepara, cfg)
+    pipe = DseeUltimatePipeline(dsx_path, dr_path, cfg)
     pcm_out, metrics = pipe.process(pcm_in)
     write_wav_pcm32(args.output, pcm_out, args.output_rate)
 

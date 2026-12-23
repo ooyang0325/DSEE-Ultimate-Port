@@ -19,7 +19,18 @@ from pathlib import Path
 
 from verify_vendor_assets import EXPECTED_ASSETS, sha256_file
 
-WEIGHT_FILES = ("dsx_param_file.bin", "DrangeparaPCM48.bin", "DrangeparaAAC128.bin")
+REQUIRED_WEIGHTS = ("dsx_param_file.bin",)
+OPTIONAL_DRANGEPARA = (
+    "DrangeparaAAC64.bin",
+    "DrangeparaAAC128.bin",
+    "DrangeparaAAC256.bin",
+    "DrangeparaMP3_128.bin",
+    "DrangeparaMP3_160.bin",
+    "DrangeparaMP3_192.bin",
+    "DrangeparaPCM441.bin",
+    "DrangeparaPCM48.bin",
+)
+DRANGEPARA_EXPECTED_BYTES = 426_576
 
 
 def _clean_env(ignore_env_token: bool) -> dict[str, str]:
@@ -63,7 +74,7 @@ def ensure_gh_auth(gh: str, account: str | None, env: dict[str, str]) -> None:
 
 def verify_downloaded_weights(dest: Path) -> bool:
     ok = True
-    for name in WEIGHT_FILES:
+    for name in REQUIRED_WEIGHTS:
         path = dest / name
         if not path.is_file():
             print(f"[MISSING] {name}")
@@ -77,6 +88,33 @@ def verify_downloaded_weights(dest: Path) -> bool:
             ok = False
         else:
             print(f"[OK] {name} ({actual_size:,} bytes, SHA-256 verified)")
+
+    dr_found = 0
+    for name in OPTIONAL_DRANGEPARA:
+        path = dest / name
+        if not path.is_file():
+            continue
+        dr_found += 1
+        actual_size = path.stat().st_size
+        actual_sha = sha256_file(path)
+        if name in EXPECTED_ASSETS:
+            exp_size, exp_sha, _ = EXPECTED_ASSETS[name]
+            if actual_size != exp_size or actual_sha != exp_sha:
+                print(f"[MISMATCH] {name}: size={actual_size} (exp {exp_size}), sha256={actual_sha}")
+                ok = False
+            else:
+                print(f"[OK] {name} ({actual_size:,} bytes, SHA-256 verified)")
+        elif actual_size != DRANGEPARA_EXPECTED_BYTES:
+            print(f"[MISMATCH] {name}: size={actual_size} (exp {DRANGEPARA_EXPECTED_BYTES})")
+            ok = False
+        else:
+            print(f"[OK] {name} ({actual_size:,} bytes, sha256={actual_sha[:16]}...)")
+
+    if dr_found == 0:
+        print("[MISSING] No Drangepara*.bin files found")
+        ok = False
+    else:
+        print(f"[SUMMARY] Verified {dr_found}/8 Drangepara*.bin weight variants.")
     return ok
 
 

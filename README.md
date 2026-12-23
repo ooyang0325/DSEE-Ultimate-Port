@@ -57,7 +57,7 @@ python tools\parse_dsx_params.py "C:\path\to\xperia10iv\dsx_param_file.bin"
 # Run Clean-Room tests & real-weight 192 kHz experiment
 python -m unittest tests\test_cleanroom.py -v
 
-# Process a 48 kHz WAV file to 192 kHz PCM32 WAV using local weights
+# Process a 48 kHz WAV file to 192 kHz PCM32 WAV (auto-selecting weight by format/codec/bitrate)
 $env:PYTHONPATH = "src"
-python -m dsee_cleanroom.cli --dsx-param "C:\path\to\xperia10iv\dsx_param_file.bin" --drangepara "C:\path\to\xperia10iv\DrangeparaAAC128.bin" --input in_48k.wav --output out_192k.wav --output-rate 192000
+python -m dsee_cleanroom.cli --weights-dir vendor --codec aac --bitrate 128000 --input in_48k.wav --output out_192k.wav --output-rate 192000
 ```
