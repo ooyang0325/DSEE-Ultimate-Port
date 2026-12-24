@@ -70,7 +70,8 @@ jobs:
       - name: Smoke-test Windows executable
         if: runner.os == 'Windows'
         run: |
-          $exe = Get-ChildItem -Path "dist\DSEE-Ultimate-*" -Filter "DSEE-Ultimate-*.exe" | Select-Object -First 1
+          $exe = Get-ChildItem -Path "dist\DSEE-Ultimate-*\DSEE-Ultimate-*.exe" | Select-Object -First 1
+          if (-not $exe) { throw "No built .exe found under dist\" }
           $p = Start-Process -FilePath $exe.FullName -ArgumentList "--smoke-test" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "Smoke test failed with exit code $($p.ExitCode)" }
 
