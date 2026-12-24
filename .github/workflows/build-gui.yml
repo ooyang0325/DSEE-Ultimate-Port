@@ -1,4 +1,4 @@
-name: Build Cross-Platform DSEE Studio GUI
+name: Build Cross-Platform DSEE Ultimate App
 
 on:
   workflow_dispatch:
@@ -67,19 +67,19 @@ jobs:
       - name: Smoke-test Windows executable
         if: runner.os == 'Windows'
         run: |
-          $exe = Get-ChildItem -Path "dist\DSEE-Ultimate-Studio-*" -Filter "DSEE-Ultimate-Studio-*.exe" | Select-Object -First 1
+          $exe = Get-ChildItem -Path "dist\DSEE-Ultimate-*" -Filter "DSEE-Ultimate-*.exe" | Select-Object -First 1
           & $exe.FullName --smoke-test
 
       - name: Package archive (Windows)
         if: runner.os == 'Windows'
-        run: Compress-Archive -Path "dist\DSEE-Ultimate-Studio-*" -DestinationPath "DSEE-Ultimate-Studio-${{ matrix.artifact_suffix }}.zip"
+        run: Compress-Archive -Path "dist\DSEE-Ultimate-*" -DestinationPath "DSEE-Ultimate-${{ matrix.artifact_suffix }}.zip"
 
       - name: Package archive (macOS / Linux)
         if: runner.os != 'Windows'
-        run: tar -czf "DSEE-Ultimate-Studio-${{ matrix.artifact_suffix }}.tar.gz" -C dist .
+        run: tar -czf "DSEE-Ultimate-${{ matrix.artifact_suffix }}.tar.gz" -C dist .
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DSEE-Ultimate-Studio-${{ matrix.artifact_suffix }}-${{ inputs.profile || 'lite' }}
-          path: DSEE-Ultimate-Studio-${{ matrix.artifact_suffix }}.*
+          name: DSEE-Ultimate-${{ matrix.artifact_suffix }}-${{ inputs.profile || 'lite' }}
+          path: DSEE-Ultimate-${{ matrix.artifact_suffix }}.*

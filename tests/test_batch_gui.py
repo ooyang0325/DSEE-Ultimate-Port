@@ -224,21 +224,24 @@ class TestHeadlessPySide6Gui(unittest.TestCase):
         self.assertIn("DSEE Ultimate", win.windowTitle())
 
         # Language & theme toggles
-        win.lang_combo.setCurrentIndex(1)  # EN
+        self.assertNotIn("工作室", win.windowTitle())
+        win._toggle_lang()  # EN
         self.assertEqual(win.lang, "en")
         win._toggle_theme()
-        win.lang_combo.setCurrentIndex(0)  # zh_TW
+        win._toggle_lang()  # zh_TW
         self.assertEqual(win.lang, "zh_TW")
 
         # Preset switching
-        win.preset_combo.setCurrentIndex(1)  # 96 kHz
+        win.preset_seg.set_current_data("balanced_96_flac")
+        win._on_preset_selected("balanced_96_flac")
         self.assertEqual(win.current_settings().output_rate, 96_000)
 
         # Sync dialog instantiation
         dlg = WeightsSyncDialog(win.tr_i18n, default_dest=Path("vendor"), parent=win)
-        self.assertTrue(dlg.ignore_env_chk.isChecked())
-        dlg.mode_combo.setCurrentIndex(1)  # PAT mode
-        self.assertFalse(dlg.ignore_env_chk.isVisible())
+        self.assertTrue(dlg.ignore_env_switch.isChecked())
+        dlg.mode_seg.set_current_data("pat")
+        dlg._on_mode_changed()
+        self.assertFalse(dlg.ignore_row_widget.isVisible())
         dlg.close()
         win.close()
         app.processEvents()

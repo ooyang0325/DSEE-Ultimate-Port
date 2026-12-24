@@ -24,7 +24,7 @@ Clean-room reverse engineering documentation, binary format parsers (topology/me
   - `weight_sync.py` — Private GitHub Release weight sync (`gh` CLI / PAT) + embedded SHA-256 verification
   - `audio_io.py` — Universal audio decoding (`FLAC/WAV/MP3/M4A/AAC/ALAC/Opus/OGG/AIFF` via `PyAV` + `soundfile`), high-precision `44.1 → 48 kHz` resampling, `mutagen` metadata/cover preservation, and hybrid peak guard / soft-knee limiter
   - `batch_processor.py` — Multi-track batch engine with 30 s seamless overlap-crossfade streaming (`>15 min` tracks), GPU/CPU smart concurrency, presets, sidecar copying, and cached 0–48 kHz Before/After spectrogram + PSD calculation
-  - `gui/` — Cross-platform **PySide6 (Qt6) Batch Studio GUI** (drag-and-drop queue, bilingual `繁體中文 / English`, Dark/Light themes, private weights sync dialog, embedded 0–48 kHz spectrogram/PSD viewer, `QSettings` persistence)
+  - `gui/` — Cross-platform **PySide6 (Qt6) Batch GUI** (Ribbon × Apple HIG concentric geometry, drag-and-drop queue, bilingual `繁體中文 / English`, Dark/Light themes, private weights sync dialog, embedded 0–48 kHz spectrogram/PSD viewer, `QSettings` persistence)
   - `cli.py` — Offline WAV-to-WAV processor, `--list-backends`, and `--export-onnx-dir`
 - `dsee_gui.py` — Top-level GUI launcher & PyInstaller entry point
 - `packaging/build_gui.py` & `.github/workflows/build-gui.yml` — Cross-platform standalone executable builder (`lite` / `full`, `onedir` / `onefile`) for Windows, macOS, and Linux
@@ -66,7 +66,7 @@ python tools\parse_dsx_params.py "C:\path\to\xperia10iv\dsx_param_file.bin"
 $env:QT_QPA_PLATFORM = "offscreen"
 python -m unittest discover -s tests -v
 
-# Launch the cross-platform Batch Studio GUI from source (uses full PyTorch GPU if installed, e.g. Intel XPU / CUDA / MPS)
+# Launch the cross-platform GUI from source (uses full PyTorch GPU if installed, e.g. Intel XPU / CUDA / MPS)
 python dsee_gui.py
 
 # Build a standalone cross-platform executable (Windows .exe / macOS .app / Linux)

@@ -18,7 +18,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "dsee_gui.py"
-APP_NAME = "DSEE-Ultimate-Studio"
+APP_NAME = "DSEE-Ultimate"
+WIN_MANIFEST = ROOT / "packaging" / "dpi_aware.manifest"
 
 COMMON_EXCLUDES = [
     "tkinter",
@@ -65,13 +66,15 @@ def build_cmd(profile: str, mode: str, *, clean: bool, console: bool) -> list[st
     if not console:
         cmd.append("--windowed")
     if is_mac and mode == "onedir":
-        cmd.append("--osx-bundle-identifier=com.dseeultimateport.batchstudio")
+        cmd.append("--osx-bundle-identifier=com.dseeultimateport.app")
+    if platform.system() == "Windows" and WIN_MANIFEST.is_file():
+        cmd.extend(["--manifest", str(WIN_MANIFEST)])
 
     # Hidden imports & native DLL/dylib collections
     for pkg in ("dsee_cleanroom", "av", "soundfile", "_soundfile_data", "mutagen", "onnxruntime", "onnx"):
         cmd.extend(["--collect-all", pkg])
 
-    cmd.extend(["--hidden-import", "matplotlib.backends.backend_qtagg"])
+    cmd.extend(["--hidden-import", "matplotlib.backends.backend_qtagg", "--hidden-import", "PySide6.QtSvg"])
 
     if profile == "full":
         cmd.extend(["--collect-all", "torch"])
