@@ -102,7 +102,7 @@ Input (2, 1, 8)
 - **High-Pow Model 8** omits `L26: ResDelayLayer` and wires `LinearRegressionLayer` directly to `(tag=2100, tag=100)` with `out_bands = 3`.
 - **CReLULayer** concatenates `[max(x, 0), max(-x, 0)]`, doubling channel width from 8 to 16.
 - **DSX v2 DSP Pipeline** (`dsx_execute_func` / `dsx_process`):
-  1. 4-band analysis (`dsx_v2_4band_filtering`) + maximally decimated filterbank (`dsx_v2_maximally_decimated_filtering`).
-  2. Subband power calculation (`dsx_v2_pow_calc`) → feeds `libnn_execute_func` (Envelope Model + optional High-Pow Model).
-  3. Envelope extrapolation (`dsx_v2_envelope_extrapolation`) applies predicted high-frequency envelopes to folded/extrapolated spectral excitation.
-  4. Up-conversion synthesis filter (`dsx_v2_generate_up_conversion_filter_2ch`, `dsx_v2_FIR_filtering_upcon`) synthesizes 48/96/192 kHz stereo PCM32.
+  1. 8-point cosine-modulated QMF (`0xf100`: `2·cos(2πk/8)`) + 4-band analysis (`dsx_v2_4band_filtering`, `ibmap @ 0xc6a0/0xc6b0`) dividing 0–24 kHz into 16 × 1.5 kHz subbands.
+  2. Subband power calculation (`dsx_v2_pow_calc`) → feeds `libnn_execute_func` (Envelope Model 0..7 + optional High-Pow Model 8).
+  3. Envelope extrapolation (`dsx_v2_envelope_extrapolation`) applies predicted high-frequency envelopes to folded/extrapolated spectral excitation (`cutoff_band..15`, up to 24 kHz).
+  4. Hi-Res ultrasonic synthesis (`dsx_v2_set_filt_hr_param` at `0x060e68`, `dsx_v2_maximally_decimated_filtering_hr` at `0x05eca0`): 4-band maximally decimated HR filterbank (`ratio=2` 96 kHz: 16-tap / 84-tap synthesis; `ratio=4` 192 kHz: 12-tap / 164-tap synthesis) spanning 24–48 kHz in 4 × 6.0 kHz ultrasonic subbands (`24–30`, `30–36`, `36–42`, `42–48 kHz`) with `hp_params = (-9.0, 10.0, -120.0, 6.0)`.

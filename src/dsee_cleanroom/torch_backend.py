@@ -390,22 +390,33 @@ class TorchDsxV2Engine:
         if pred_hp_db is not None and self.ratio > 1:
             hp_offset = float(self.dsx.high_pow_params[0]) if self.dsx.high_pow_params else -9.0
             hp_floor = float(self.dsx.high_pow_params[2]) if self.dsx.high_pow_params else -120.0
-            uhf_preds = [pred_hp_db[:, :, 1:2], pred_hp_db[:, :, 2:3], pred_hp_db[:, :, 2:3] - 4.0]
+            # Sony 4-band HR ultrasonic filterbank: 4x 6.0 kHz subbands covering 24-48 kHz
+            hr_bins_per_band = bins_per_band * 4  # 64 bins = 6.0 kHz
+            hr_rms_scale = float(np.sqrt(win_pow_norm / float(hr_bins_per_band)) * self.ratio * self.dsx_mix)
+            src_hi_end = min(n_bands_48k, self.cutoff_band) * bins_per_band
+            src_hi_lo = max(2 * bins_per_band, src_hi_end - hr_bins_per_band)
+            src_exc = specs[:, :, src_hi_lo : src_hi_lo + hr_bins_per_band]
+            src_rms = torch.sqrt((src_exc.real.square() + src_exc.imag.square()).mean(dim=-1, keepdim=True) + 1e-12)
+
+            uhf_preds = [
+                pred_hp_db[:, :, 1:2],
+                pred_hp_db[:, :, 2:3],
+                pred_hp_db[:, :, 2:3] - 6.0,
+                pred_hp_db[:, :, 2:3] - 14.0,
+            ]
+            base_bin = n_bands_48k * bins_per_band
             for k, uhf_db in enumerate(uhf_preds):
-                t_lo = (n_bands_48k + k) * bins_per_band
-                t_hi = t_lo + bins_per_band
+                t_lo = base_bin + k * hr_bins_per_band
+                t_hi = t_lo + hr_bins_per_band
                 if t_hi > sp_out.shape[2]:
                     break
-                src_band = max(3, self.cutoff_band - 2 - k)
-                s_lo = src_band * bins_per_band
-                s_hi = s_lo + bins_per_band
-                exc = specs[:, :, s_lo:s_hi]
-                exc_rms = torch.sqrt((exc.real.square() + exc.imag.square()).mean(dim=-1, keepdim=True) + 1e-12)
-                max_uhf_db = torch.clamp(top_band_db - 3.0 * float(k + 1), max=-24.0)
+                tilt_db = torch.linspace(0.0, -4.5 if k < 3 else -18.0, hr_bins_per_band, device=self.device)
+                tilt_lin = torch.pow(10.0, tilt_db / 20.0).view(1, 1, -1)
+                max_uhf_db = torch.clamp(top_band_db - 4.5 * float(k + 1) + 6.0, max=-24.0)
                 target_db = torch.clamp(uhf_db + hp_offset, min=hp_floor)
                 target_db = torch.minimum(target_db, max_uhf_db)
-                target_rms = torch.pow(10.0, target_db / 20.0) * bin_rms_scale
-                sp_out[:, :, t_lo:t_hi] = exc * (target_rms / exc_rms)
+                target_rms = torch.pow(10.0, target_db / 20.0) * hr_rms_scale
+                sp_out[:, :, t_lo:t_hi] = src_exc * (target_rms / src_rms) * tilt_lin
 
         recon = torch.fft.irfft(sp_out, n=self.n_fft_out, dim=-1) * self.win_out
         out_len = (n_frames - 1) * self.hop_out + self.n_fft_out

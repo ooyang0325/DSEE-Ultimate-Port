@@ -192,22 +192,36 @@ class DseeUltimatePipeline:
         if pred_hp_db is not None and ratio > 1:
             hp_offset = float(self.dsx.high_pow_params[0]) if self.dsx.high_pow_params else -9.0
             hp_floor = float(self.dsx.high_pow_params[2]) if self.dsx.high_pow_params else -120.0
-            # Model 8 outputs 1 and 2 are the ultrasonic subband envelopes (output 0 is broadband ref)
-            uhf_preds = [pred_hp_db[:, :, 1:2], pred_hp_db[:, :, 2:3], pred_hp_db[:, :, 2:3] - 4.0]
+            # Sony dsx_v2_maximally_decimated_filtering_hr splits 24-48 kHz into 4x 6.0 kHz bands
+            # (64 FFT bins per 6 kHz band at n_fft_in=512). Map High-Pow Model 8 to 24-30, 30-36,
+            # 36-42 kHz plus a smooth cosine-tapered 42-48 kHz roll-off to eliminate brick-wall cliffs.
+            hr_bins_per_band = bins_per_band * 4  # 64 bins = 6.0 kHz
+            hr_rms_scale = float(np.sqrt(win_pow_norm / float(hr_bins_per_band)) * ratio * self.config.dsx_mix)
+            # Source 6 kHz excitation slice from upper baseband (e.g. 12-18 kHz or 15-21 kHz)
+            src_hi_end = min(n_bands_48k, self.config.cutoff_band) * bins_per_band
+            src_hi_lo = max(2 * bins_per_band, src_hi_end - hr_bins_per_band)
+            src_exc = specs[:, :, src_hi_lo : src_hi_lo + hr_bins_per_band]
+            src_rms = np.sqrt(np.mean(src_exc.real * src_exc.real + src_exc.imag * src_exc.imag, axis=-1, keepdims=True) + 1e-12)
+
+            uhf_preds = [
+                pred_hp_db[:, :, 1:2],        # 24 - 30 kHz
+                pred_hp_db[:, :, 2:3],        # 30 - 36 kHz
+                pred_hp_db[:, :, 2:3] - 6.0,  # 36 - 42 kHz
+                pred_hp_db[:, :, 2:3] - 14.0, # 42 - 48 kHz (tapered roll-off)
+            ]
+            base_bin = n_bands_48k * bins_per_band  # 24.0 kHz
             for k, uhf_db in enumerate(uhf_preds):
-                t_lo = (n_bands_48k + k) * bins_per_band
-                t_hi = t_lo + bins_per_band
+                t_lo = base_bin + k * hr_bins_per_band
+                t_hi = t_lo + hr_bins_per_band
                 if t_hi > sp_out.shape[2]:
                     break
-                src_band = max(3, self.config.cutoff_band - 2 - k)
-                s_lo = src_band * bins_per_band
-                s_hi = s_lo + bins_per_band
-                exc = specs[:, :, s_lo:s_hi]
-                exc_rms = np.sqrt(np.mean(exc.real * exc.real + exc.imag * exc.imag, axis=-1, keepdims=True) + 1e-12)
-                max_uhf_db = np.minimum(-24.0, top_band_db - 3.0 * float(k + 1))
+                # Smooth intra-band spectral tilt so PSD slopes continuously without steps
+                tilt_db = np.linspace(0.0, -4.5 if k < 3 else -18.0, hr_bins_per_band, dtype=np.float32)
+                tilt_lin = np.power(10.0, tilt_db / 20.0)[None, None, :]
+                max_uhf_db = np.minimum(-24.0, top_band_db - 4.5 * float(k + 1) + 6.0)
                 target_db = np.clip(uhf_db + hp_offset, hp_floor, max_uhf_db)
-                target_rms = np.power(10.0, target_db / 20.0) * bin_rms_scale
-                sp_out[:, :, t_lo:t_hi] = exc * (target_rms / exc_rms)
+                target_rms = np.power(10.0, target_db / 20.0) * hr_rms_scale
+                sp_out[:, :, t_lo:t_hi] = src_exc * (target_rms / src_rms) * tilt_lin
 
         # 5. Batched IRFFT + zero-loop even/odd overlap-add
         recon = np.fft.irfft(sp_out, n=n_fft_out, axis=-1).astype(np.float32) * win_out
