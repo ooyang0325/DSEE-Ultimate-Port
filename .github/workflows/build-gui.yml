@@ -1,4 +1,4 @@
-name: Build Cross-Platform DSEE Ultimate App
+name: Build & Release Cross-Platform DSEE Ultimate App
 
 on:
   workflow_dispatch:
@@ -12,9 +12,17 @@ on:
           - lite
           - directml
           - full
+      release_tag:
+        description: "Optional tag to publish/update a GitHub Release automatically (e.g. v0.2.0)"
+        required: false
+        default: ""
+        type: string
   push:
     tags:
       - "v*"
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -108,3 +116,39 @@ jobs:
         with:
           name: DSEE-Ultimate-${{ matrix.artifact_suffix }}-${{ inputs.profile || 'lite' }}
           path: DSEE-Ultimate-${{ matrix.artifact_suffix }}.*
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          ls -lh
+          sha256sum DSEE-Ultimate-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          PROFILE: ${{ inputs.profile || 'lite' }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/* --clobber
+          else
+            gh release create "$TAG_NAME" release-assets/* \
+              --target "$GITHUB_SHA" \
+              --title "DSEE Ultimate Port $TAG_NAME" \
+              --generate-notes
+          fi
