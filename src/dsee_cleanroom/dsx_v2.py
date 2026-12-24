@@ -126,10 +126,17 @@ class DseeUltimatePipeline:
 
         specs = np.fft.rfft(frames * win_in, axis=-1).astype(np.complex64)
         floor_db = float(self.dsx.env_params[2])
-        sp8 = specs[:, :, : 8 * bins_per_band]
-        mag2_8 = (sp8.real * sp8.real + sp8.imag * sp8.imag).reshape(2, n_frames, 8, bins_per_band).mean(axis=-1)
-        mag2_8 /= float(n_fft_in * n_fft_in)
-        feats_db = np.maximum(10.0 * np.log10(mag2_8 + 1e-12), floor_db).astype(np.float32)
+        # Window-normalized subband total power so full-scale tone = 0 dB (matches StandardizingLayer mean)
+        win_pow_norm = float(0.5 * n_fft_in * np.sum(win_in * win_in))
+        sp_all16 = specs[:, :, : n_bands_48k * bins_per_band]
+        band_pow16 = (
+            (sp_all16.real * sp_all16.real + sp_all16.imag * sp_all16.imag)
+            .reshape(2, n_frames, n_bands_48k, bins_per_band)
+            .sum(axis=-1)
+            / win_pow_norm
+        )
+        band_db16 = np.maximum(10.0 * np.log10(band_pow16 + 1e-12), floor_db).astype(np.float32)
+        feats_db = band_db16[:, :, :8]
 
         # 2. Run Sony libnn Envelope Model (Models 0..7)
         model_idx = self.config.cutoff_band - 8
@@ -148,11 +155,15 @@ class DseeUltimatePipeline:
             self._hp_runner.reset()
             pred_hp_db = self._hp_runner.process(feats_db)
 
-        # 4. Vectorized spectral excitation & envelope shaping across ALL frames at once
+        # 4. Calibrated spectral excitation & envelope shaping across ALL frames
         sp_out = np.zeros((2, n_frames, n_fft_out // 2 + 1), dtype=np.complex64)
         sp_out[:, :, : n_fft_in // 2 + 1] = specs * float(ratio)
 
-        scale_factor = float(n_fft_in * ratio) * float(self.config.dsx_mix)
+        # Exact inverse of band_pow16 -> per-bin RMS in upsampled FFT domain
+        bin_rms_scale = float(np.sqrt(win_pow_norm / float(bins_per_band)) * ratio * self.config.dsx_mix)
+        ref_band_db = band_db16[:, :, self.config.cutoff_band - 1 : self.config.cutoff_band]  # (2, T, 1)
+        top_band_db = ref_band_db.copy()
+
         n_pred = pred_env_db.shape[2]
         for k in range(n_pred):
             target_band = self.config.cutoff_band + k
@@ -165,13 +176,25 @@ class DseeUltimatePipeline:
             s_hi = s_lo + bins_per_band
             exc = specs[:, :, s_lo:s_hi]
             exc_rms = np.sqrt(np.mean(exc.real * exc.real + exc.imag * exc.imag, axis=-1, keepdims=True) + 1e-12)
-            target_db = np.clip(pred_env_db[:, :, k : k + 1], floor_db, 0.0)
-            target_rms = np.power(10.0, target_db / 20.0) * scale_factor
-            sp_out[:, :, t_lo:t_hi] += exc * (target_rms / exc_rms)
+
+            # Cap smoothly below the actual cutoff boundary so no unnatural upward step occurs
+            max_allowed_db = np.minimum(0.0, ref_band_db - 1.5 * float(k + 1))
+            target_db = np.clip(pred_env_db[:, :, k : k + 1], floor_db, max_allowed_db)
+            top_band_db = target_db
+            target_rms = np.power(10.0, target_db / 20.0) * bin_rms_scale
+
+            # Only fill missing energy where synthesized envelope exceeds existing baseband content
+            cur_band = sp_out[:, :, t_lo:t_hi]
+            cur_rms = np.sqrt(np.mean(cur_band.real * cur_band.real + cur_band.imag * cur_band.imag, axis=-1, keepdims=True) + 1e-12)
+            need = np.maximum(0.0, target_rms - cur_rms)
+            sp_out[:, :, t_lo:t_hi] = cur_band + exc * (need / exc_rms)
 
         if pred_hp_db is not None and ratio > 1:
+            hp_offset = float(self.dsx.high_pow_params[0]) if self.dsx.high_pow_params else -9.0
             hp_floor = float(self.dsx.high_pow_params[2]) if self.dsx.high_pow_params else -120.0
-            for k in range(pred_hp_db.shape[2]):
+            # Model 8 outputs 1 and 2 are the ultrasonic subband envelopes (output 0 is broadband ref)
+            uhf_preds = [pred_hp_db[:, :, 1:2], pred_hp_db[:, :, 2:3], pred_hp_db[:, :, 2:3] - 4.0]
+            for k, uhf_db in enumerate(uhf_preds):
                 t_lo = (n_bands_48k + k) * bins_per_band
                 t_hi = t_lo + bins_per_band
                 if t_hi > sp_out.shape[2]:
@@ -181,8 +204,9 @@ class DseeUltimatePipeline:
                 s_hi = s_lo + bins_per_band
                 exc = specs[:, :, s_lo:s_hi]
                 exc_rms = np.sqrt(np.mean(exc.real * exc.real + exc.imag * exc.imag, axis=-1, keepdims=True) + 1e-12)
-                target_db = np.clip(pred_hp_db[:, :, k : k + 1], hp_floor, -12.0)
-                target_rms = np.power(10.0, target_db / 20.0) * scale_factor
+                max_uhf_db = np.minimum(-24.0, top_band_db - 3.0 * float(k + 1))
+                target_db = np.clip(uhf_db + hp_offset, hp_floor, max_uhf_db)
+                target_rms = np.power(10.0, target_db / 20.0) * bin_rms_scale
                 sp_out[:, :, t_lo:t_hi] = exc * (target_rms / exc_rms)
 
         # 5. Batched IRFFT + zero-loop even/odd overlap-add

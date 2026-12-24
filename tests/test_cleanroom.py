@@ -170,9 +170,10 @@ class TestSonyWeightsExperiment(unittest.TestCase):
         print(f"  Output 14-24 kHz:     {out_hf:.2f} dB (gain +{out_hf - in_hf:.2f} dB)")
         print(f"  Output 24-30 kHz:     {out_uhf:.2f} dB")
 
-        # Verify real high-frequency bandwidth extension occurred
+        # Verify real high-frequency bandwidth extension with natural monotonic roll-off (no ultrasonic spike)
         self.assertGreater(out_hf, in_hf + 10.0)
-        self.assertGreater(out_uhf, -110.0)
+        self.assertGreater(out_uhf, -120.0)
+        self.assertLess(out_uhf, out_hf)
 
     def test_gpu_backends_numerical_parity_with_numpy(self) -> None:
         accels = detect_accelerators()

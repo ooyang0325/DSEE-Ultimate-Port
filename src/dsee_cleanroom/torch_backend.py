@@ -334,10 +334,16 @@ class TorchDsxV2Engine:
 
         specs = torch.fft.rfft(frames * self.win_in, dim=-1)
         floor_db = float(self.dsx.env_params[2])
-        sp8 = specs[:, :, : 8 * bins_per_band]
-        mag2_8 = (sp8.real.square() + sp8.imag.square()).reshape(2, n_frames, 8, bins_per_band).mean(dim=-1)
-        mag2_8 = mag2_8 / float(self.n_fft_in * self.n_fft_in)
-        feats_db = torch.clamp(10.0 * torch.log10(mag2_8 + 1e-12), min=floor_db)
+        win_pow_norm = float(0.5 * self.n_fft_in * torch.sum(self.win_in * self.win_in).item())
+        sp_all16 = specs[:, :, : n_bands_48k * bins_per_band]
+        band_pow16 = (
+            (sp_all16.real.square() + sp_all16.imag.square())
+            .reshape(2, n_frames, n_bands_48k, bins_per_band)
+            .sum(dim=-1)
+            / win_pow_norm
+        )
+        band_db16 = torch.clamp(10.0 * torch.log10(band_pow16 + 1e-12), min=floor_db)
+        feats_db = band_db16[:, :, :8]
 
         self.env_runner.reset()
         pred_env_db = self.env_runner.process_tensor(feats_db)
@@ -353,7 +359,10 @@ class TorchDsxV2Engine:
         sp_out = torch.zeros((2, n_frames, self.n_fft_out // 2 + 1), dtype=specs.dtype, device=self.device)
         sp_out[:, :, : self.n_fft_in // 2 + 1] = specs * float(self.ratio)
 
-        scale_factor = float(self.n_fft_in * self.ratio) * self.dsx_mix
+        bin_rms_scale = float(np.sqrt(win_pow_norm / float(bins_per_band)) * self.ratio * self.dsx_mix)
+        ref_band_db = band_db16[:, :, self.cutoff_band - 1 : self.cutoff_band]
+        top_band_db = ref_band_db
+
         n_pred = pred_env_db.shape[2]
         for k in range(n_pred):
             target_band = self.cutoff_band + k
@@ -366,13 +375,23 @@ class TorchDsxV2Engine:
             s_hi = s_lo + bins_per_band
             exc = specs[:, :, s_lo:s_hi]
             exc_rms = torch.sqrt((exc.real.square() + exc.imag.square()).mean(dim=-1, keepdim=True) + 1e-12)
-            target_db = torch.clamp(pred_env_db[:, :, k : k + 1], min=floor_db, max=0.0)
-            target_rms = torch.pow(10.0, target_db / 20.0) * scale_factor
-            sp_out[:, :, t_lo:t_hi] = sp_out[:, :, t_lo:t_hi] + exc * (target_rms / exc_rms)
+
+            max_allowed_db = torch.clamp(ref_band_db - 1.5 * float(k + 1), max=0.0)
+            target_db = torch.clamp(pred_env_db[:, :, k : k + 1], min=floor_db)
+            target_db = torch.minimum(target_db, max_allowed_db)
+            top_band_db = target_db
+            target_rms = torch.pow(10.0, target_db / 20.0) * bin_rms_scale
+
+            cur_band = sp_out[:, :, t_lo:t_hi]
+            cur_rms = torch.sqrt((cur_band.real.square() + cur_band.imag.square()).mean(dim=-1, keepdim=True) + 1e-12)
+            need = torch.clamp(target_rms - cur_rms, min=0.0)
+            sp_out[:, :, t_lo:t_hi] = cur_band + exc * (need / exc_rms)
 
         if pred_hp_db is not None and self.ratio > 1:
+            hp_offset = float(self.dsx.high_pow_params[0]) if self.dsx.high_pow_params else -9.0
             hp_floor = float(self.dsx.high_pow_params[2]) if self.dsx.high_pow_params else -120.0
-            for k in range(pred_hp_db.shape[2]):
+            uhf_preds = [pred_hp_db[:, :, 1:2], pred_hp_db[:, :, 2:3], pred_hp_db[:, :, 2:3] - 4.0]
+            for k, uhf_db in enumerate(uhf_preds):
                 t_lo = (n_bands_48k + k) * bins_per_band
                 t_hi = t_lo + bins_per_band
                 if t_hi > sp_out.shape[2]:
@@ -382,8 +401,10 @@ class TorchDsxV2Engine:
                 s_hi = s_lo + bins_per_band
                 exc = specs[:, :, s_lo:s_hi]
                 exc_rms = torch.sqrt((exc.real.square() + exc.imag.square()).mean(dim=-1, keepdim=True) + 1e-12)
-                target_db = torch.clamp(pred_hp_db[:, :, k : k + 1], min=hp_floor, max=-12.0)
-                target_rms = torch.pow(10.0, target_db / 20.0) * scale_factor
+                max_uhf_db = torch.clamp(top_band_db - 3.0 * float(k + 1), max=-24.0)
+                target_db = torch.clamp(uhf_db + hp_offset, min=hp_floor)
+                target_db = torch.minimum(target_db, max_uhf_db)
+                target_rms = torch.pow(10.0, target_db / 20.0) * bin_rms_scale
                 sp_out[:, :, t_lo:t_hi] = exc * (target_rms / exc_rms)
 
         recon = torch.fft.irfft(sp_out, n=self.n_fft_out, dim=-1) * self.win_out
