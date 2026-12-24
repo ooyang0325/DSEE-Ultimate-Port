@@ -9,7 +9,16 @@ from pathlib import Path
 import numpy as np
 
 from .backends import AcceleratorInfo, select_backend
-from .drx_srdn import DrxSrdnEngine, load_drangepara_file, overlap_add_50pct_np
+from .drx_srdn import DrxSrdnEngine, load_drangepara_file
+from .dsx_filters import (
+    build_16band_cmfb_filters,
+    build_hr_decim4_whitening_bank,
+    build_hr_upcon_4band_bank,
+    build_polyphase_interp_fir,
+    np_conv1d_same,
+    np_polyphase_upcon,
+    sony_lcg_noise,
+)
 from .libnn import DsxParamContainer, SequentialModel, load_dsx_param_file
 
 
@@ -100,135 +109,130 @@ class DseeUltimatePipeline:
                 self.drx = DrxSrdnEngine(weights, strength=self.config.drx_strength)
 
     def _run_dsx_v2(self, pcm48: np.ndarray) -> tuple[np.ndarray, dict[str, float]]:
-        """Vectorized DSX v2 STFT, libnn AI envelope inference, and upsampled ISTFT."""
+        """1:1 Time-domain Sony DSX v2 pipeline (CMFB + libnn + polyphase FIR + 4x whitened HR upcon)."""
         if self._torch_dsx is not None:
             return self._torch_dsx.process(pcm48)
 
         ratio = self.config.output_rate // self.config.input_rate  # 1, 2, or 4
-        n_fft_in = 512
-        hop_in = 256
-        n_fft_out = n_fft_in * ratio
-        hop_out = hop_in * ratio
-        n_bands_48k = 16
-        bins_per_band = 16
-
+        block_size = 128  # Sony dsx_execute_func 0x80-sample block
         n_samples = pcm48.shape[0]
-        pad_tail = (hop_in - (n_samples % hop_in)) % hop_in + n_fft_in
-        x_pad = np.pad(pcm48, ((hop_in, pad_tail), (0, 0)), mode="constant")
-        win_in = np.hanning(n_fft_in).astype(np.float32)
-        win_out = np.hanning(n_fft_out).astype(np.float32)
-        win_out_sq = win_out * win_out
+        pad_tail = (block_size - (n_samples % block_size)) % block_size
+        x = np.pad(pcm48.T.astype(np.float32, copy=False), ((0, 0), (0, pad_tail)), mode="constant")  # (2, N_pad)
+        n_pad = x.shape[1]
+        n_blocks = n_pad // block_size
 
-        # 1. Zero-copy strided framing + batched RFFT across (2, n_frames, 512)
-        frames = np.lib.stride_tricks.sliding_window_view(x_pad, n_fft_in, axis=0)[::hop_in]
-        frames = np.transpose(frames, (1, 0, 2))
-        n_frames = frames.shape[1]
+        # 1. 16-band time-domain cosine-modulated filterbank (41-tap, dsx_v2_lpf_to_bpf)
+        cmfb_16 = build_16band_cmfb_filters(41)  # (16, 41)
+        subbands = np_conv1d_same(x, cmfb_16)  # (2, 16, N_pad)
 
-        specs = np.fft.rfft(frames * win_in, axis=-1).astype(np.complex64)
         floor_db = float(self.dsx.env_params[2])
-        # Window-normalized subband total power so full-scale tone = 0 dB (matches StandardizingLayer mean)
-        win_pow_norm = float(0.5 * n_fft_in * np.sum(win_in * win_in))
-        sp_all16 = specs[:, :, : n_bands_48k * bins_per_band]
-        band_pow16 = (
-            (sp_all16.real * sp_all16.real + sp_all16.imag * sp_all16.imag)
-            .reshape(2, n_frames, n_bands_48k, bins_per_band)
-            .sum(axis=-1)
-            / win_pow_norm
-        )
+        # Full-scale sine inside band -> mean(y^2) = 0.5 -> 2*mean(y^2) = 1.0 (0 dB)
+        band_pow16 = 2.0 * np.mean(subbands.reshape(2, 16, n_blocks, block_size) ** 2, axis=-1)
+        band_pow16 = np.transpose(band_pow16, (0, 2, 1))  # (2, n_blocks, 16)
         band_db16 = np.maximum(10.0 * np.log10(band_pow16 + 1e-12), floor_db).astype(np.float32)
-        feats_db = band_db16[:, :, :8]
+        feats_db = band_db16[:, :, :8]  # lower 8 bands (0-12 kHz)
 
-        # 2. Run Sony libnn Envelope Model (Models 0..7)
+        # 2. Sony libnn Envelope Model (Models 0..7) & High-Pow Model (Model 8)
         model_idx = self.config.cutoff_band - 8
         self._env_runner.reset()
-        pred_env_db = self._env_runner.process(feats_db)
-        if self.dsx.env_delay > 0 and n_frames > self.dsx.env_delay:
+        pred_env_db = self._env_runner.process(feats_db)  # (2, n_blocks, n_pred)
+        if self.dsx.env_delay > 0 and n_blocks > self.dsx.env_delay:
             d = self.dsx.env_delay
             pred_env_db = np.concatenate(
                 [pred_env_db[:, d:, :], np.repeat(pred_env_db[:, -1:, :], d, axis=1)],
                 axis=1,
             )
 
-        # 3. Run High-Pow Model (Model 8) when upsampling above 48 kHz
         pred_hp_db: np.ndarray | None = None
         if ratio > 1 and self._hp_runner is not None:
             self._hp_runner.reset()
-            pred_hp_db = self._hp_runner.process(feats_db)
+            pred_hp_db = self._hp_runner.process(feats_db)  # (2, n_blocks, 3)
 
-        # 4. Calibrated spectral excitation & envelope shaping across ALL frames
-        sp_out = np.zeros((2, n_frames, n_fft_out // 2 + 1), dtype=np.complex64)
-        sp_out[:, :, : n_fft_in // 2 + 1] = specs * float(ratio)
-
-        # Exact inverse of band_pow16 -> per-bin RMS in upsampled FFT domain
-        bin_rms_scale = float(np.sqrt(win_pow_norm / float(bins_per_band)) * ratio * self.config.dsx_mix)
-        ref_band_db = band_db16[:, :, self.config.cutoff_band - 1 : self.config.cutoff_band]  # (2, T, 1)
+        # 3. Time-domain baseband high-frequency restoration (cutoff_band..15, up to 24 kHz)
+        x_restored = x.copy()
+        ref_band_db = band_db16[:, :, self.config.cutoff_band - 1 : self.config.cutoff_band]  # (2, n_blocks, 1)
         top_band_db = ref_band_db.copy()
+        t_idx = np.arange(n_pad, dtype=np.float32)
+        block_centers = (np.arange(n_blocks, dtype=np.float32) + 0.5) * block_size
+        mix = float(self.config.dsx_mix)
 
         n_pred = pred_env_db.shape[2]
         for k in range(n_pred):
-            target_band = self.config.cutoff_band + k
-            if target_band >= n_bands_48k:
+            target_b = self.config.cutoff_band + k
+            if target_b >= 16:
                 break
-            t_lo = target_band * bins_per_band
-            t_hi = t_lo + bins_per_band
-            src_band = max(2, self.config.cutoff_band - 1 - (k % max(1, self.config.cutoff_band - 3)))
-            s_lo = src_band * bins_per_band
-            s_hi = s_lo + bins_per_band
-            exc = specs[:, :, s_lo:s_hi]
-            exc_rms = np.sqrt(np.mean(exc.real * exc.real + exc.imag * exc.imag, axis=-1, keepdims=True) + 1e-12)
+            src_b = max(2, self.config.cutoff_band - 1 - (k % max(1, self.config.cutoff_band - 3)))
+            df_hz = float(target_b - src_b) * 1500.0
+            # Time-domain cosine frequency translation + target CMFB bandpass isolation
+            carrier = (2.0 * np.cos(2.0 * np.pi * df_hz * t_idx / 48_000.0)).astype(np.float32)
+            exc_b = np_conv1d_same(subbands[:, src_b, :] * carrier[None, :], cmfb_16[target_b : target_b + 1])[:, 0, :]
 
-            # Cap smoothly below the actual cutoff boundary so no unnatural upward step occurs
-            max_allowed_db = np.minimum(0.0, ref_band_db - 1.5 * float(k + 1))
-            target_db = np.clip(pred_env_db[:, :, k : k + 1], floor_db, max_allowed_db)
-            top_band_db = target_db
-            target_rms = np.power(10.0, target_db / 20.0) * bin_rms_scale
+            exc_rms = np.sqrt(np.mean(exc_b.reshape(2, n_blocks, block_size) ** 2, axis=-1) + 1e-12)
+            cur_rms = np.sqrt(np.mean(subbands[:, target_b, :].reshape(2, n_blocks, block_size) ** 2, axis=-1) + 1e-12)
 
-            # Only fill missing energy where synthesized envelope exceeds existing baseband content
-            cur_band = sp_out[:, :, t_lo:t_hi]
-            cur_rms = np.sqrt(np.mean(cur_band.real * cur_band.real + cur_band.imag * cur_band.imag, axis=-1, keepdims=True) + 1e-12)
-            need = np.maximum(0.0, target_rms - cur_rms)
-            sp_out[:, :, t_lo:t_hi] = cur_band + exc * (need / exc_rms)
+            max_allowed_db = np.minimum(0.0, ref_band_db[:, :, 0] - 2.0 * float(k + 1))
+            target_db = np.clip(pred_env_db[:, :, k], floor_db, max_allowed_db)
+            top_band_db = target_db[:, :, None]
+            # RMS corresponding to target_db where 2*rms^2 = 10^(db/10) -> rms = sqrt(0.5) * 10^(db/20)
+            target_rms = np.sqrt(0.5) * np.power(10.0, target_db / 20.0) * mix
+            gain_blk = np.maximum(0.0, target_rms - cur_rms) / (exc_rms + 1e-7)
 
+            # Smooth linear gain interpolation across samples (zero block-edge zipper artifacts)
+            for ch in range(2):
+                g_smp = np.interp(t_idx, block_centers, gain_blk[ch]).astype(np.float32)
+                x_restored[ch] += exc_b[ch] * g_smp
+
+        # 4. Symmetric polyphase FIR baseband upsampling (dsx_v2_FIR_filtering_upcon)
+        interp_fir = build_polyphase_interp_fir(ratio)
+        y_out = np_polyphase_upcon(x_restored, interp_fir, ratio)  # (2, N_pad * ratio)
+
+        # 5. Time-domain Hi-Res ultrasonic synthesis (24-48 kHz) via 4x whitened decimation + LCG + 4-band upcon
         if pred_hp_db is not None and ratio > 1:
+            white_bank = build_hr_decim4_whitening_bank(33)  # (4, 33)
+            w_sub = np_conv1d_same(x_restored, white_bank)  # (2, 4, N_pad)
+            # Spectrally flatten (whiten) all 4 bands to unit RMS per block -> ZERO 30 kHz sawtooth!
+            w_rms = np.sqrt(np.mean(w_sub.reshape(2, 4, n_blocks, block_size) ** 2, axis=-1, keepdims=True) + 1e-10)
+            w_flat = (w_sub.reshape(2, 4, n_blocks, block_size) / w_rms).reshape(2, 4, n_pad)
+            harm_12k = np.mean(w_flat, axis=1)[:, ::4]  # 4x decimation -> 12 kHz (32 samples/block)
+
+            n_12k = harm_12k.shape[1]
+            blk_12k = block_size // 4  # 32
+            # Sony sub_5b6a0 LCG stochastic air component gated at -86 dB
+            lcg_12k = sony_lcg_noise(n_12k, seed=1)
+            base_energy_db = np.max(band_db16[:, :, :8], axis=-1)  # (2, n_blocks)
+            gate = (base_energy_db > -86.0).astype(np.float32)[:, :, None]
+            exc_12k = (0.85 * harm_12k.reshape(2, n_blocks, blk_12k) + 0.15 * lcg_12k.reshape(2, n_blocks, blk_12k)) * gate
+            exc_12k_rms = np.sqrt(np.mean(exc_12k ** 2, axis=-1, keepdims=True) + 1e-10)
+            exc_12k = (exc_12k / exc_12k_rms).reshape(2, n_12k)  # unit-RMS spectrally flat 12 kHz excitation
+
+            hr_bank_4 = build_hr_upcon_4band_bank(ratio)  # (4, 83 or 163)
+            up = 4 * ratio  # 8 (96 kHz) or 16 (192 kHz)
             hp_offset = float(self.dsx.high_pow_params[0]) if self.dsx.high_pow_params else -9.0
             hp_floor = float(self.dsx.high_pow_params[2]) if self.dsx.high_pow_params else -120.0
-            # Sony dsx_v2_maximally_decimated_filtering_hr splits 24-48 kHz into 4x 6.0 kHz bands
-            # (64 FFT bins per 6 kHz band at n_fft_in=512). Map High-Pow Model 8 to 24-30, 30-36,
-            # 36-42 kHz plus a smooth cosine-tapered 42-48 kHz roll-off to eliminate brick-wall cliffs.
-            hr_bins_per_band = bins_per_band * 4  # 64 bins = 6.0 kHz
-            hr_rms_scale = float(np.sqrt(win_pow_norm / float(hr_bins_per_band)) * ratio * self.config.dsx_mix)
-            # Source 6 kHz excitation slice from upper baseband (e.g. 12-18 kHz or 15-21 kHz)
-            src_hi_end = min(n_bands_48k, self.config.cutoff_band) * bins_per_band
-            src_hi_lo = max(2 * bins_per_band, src_hi_end - hr_bins_per_band)
-            src_exc = specs[:, :, src_hi_lo : src_hi_lo + hr_bins_per_band]
-            src_rms = np.sqrt(np.mean(src_exc.real * src_exc.real + src_exc.imag * src_exc.imag, axis=-1, keepdims=True) + 1e-12)
+            t_12k = np.arange(n_12k, dtype=np.float32)
+            blk_12k_centers = (np.arange(n_blocks, dtype=np.float32) + 0.5) * blk_12k
 
+            # 4 contiguous 6 kHz ultrasonic bands: 24-30, 30-36, 36-42, 42-48 kHz
             uhf_preds = [
-                pred_hp_db[:, :, 1:2],        # 24 - 30 kHz
-                pred_hp_db[:, :, 2:3],        # 30 - 36 kHz
-                pred_hp_db[:, :, 2:3] - 6.0,  # 36 - 42 kHz
-                pred_hp_db[:, :, 2:3] - 14.0, # 42 - 48 kHz (tapered roll-off)
+                pred_hp_db[:, :, 1],          # 24-30 kHz
+                pred_hp_db[:, :, 2],          # 30-36 kHz
+                pred_hp_db[:, :, 2] - 7.0,    # 36-42 kHz
+                pred_hp_db[:, :, 2] - 16.0,   # 42-48 kHz
             ]
-            base_bin = n_bands_48k * bins_per_band  # 24.0 kHz
+            # Per-6kHz-band total power is ~4x (+6 dB) of a 1.5 kHz band at equal PSD density;
+            # cap smoothly below top_band_db with natural -6 dB per 6 kHz ultrasonic roll-off
             for k, uhf_db in enumerate(uhf_preds):
-                t_lo = base_bin + k * hr_bins_per_band
-                t_hi = t_lo + hr_bins_per_band
-                if t_hi > sp_out.shape[2]:
-                    break
-                # Smooth intra-band spectral tilt so PSD slopes continuously without steps
-                tilt_db = np.linspace(0.0, -4.5 if k < 3 else -18.0, hr_bins_per_band, dtype=np.float32)
-                tilt_lin = np.power(10.0, tilt_db / 20.0)[None, None, :]
-                max_uhf_db = np.minimum(-24.0, top_band_db - 4.5 * float(k + 1) + 6.0)
+                max_uhf_db = np.minimum(-18.0, top_band_db[:, :, 0] - 5.5 * float(k + 1) + 4.0)
                 target_db = np.clip(uhf_db + hp_offset, hp_floor, max_uhf_db)
-                target_rms = np.power(10.0, target_db / 20.0) * hr_rms_scale
-                sp_out[:, :, t_lo:t_hi] = src_exc * (target_rms / src_rms) * tilt_lin
+                target_rms = np.sqrt(0.5) * np.power(10.0, target_db / 20.0) * mix
+                band_in = np.empty((2, n_12k), dtype=np.float32)
+                for ch in range(2):
+                    g_12k = np.interp(t_12k, blk_12k_centers, target_rms[ch]).astype(np.float32)
+                    band_in[ch] = exc_12k[ch] * g_12k
+                y_out += np_polyphase_upcon(band_in, hr_bank_4[k], up)
 
-        # 5. Batched IRFFT + zero-loop even/odd overlap-add
-        recon = np.fft.irfft(sp_out, n=n_fft_out, axis=-1).astype(np.float32) * win_out
-        out_len = (n_frames - 1) * hop_out + n_fft_out
-        y_out = overlap_add_50pct_np(recon, win_out_sq, hop_out, out_len)
         out_samples = n_samples * ratio
-        result = np.clip(y_out[hop_out : hop_out + out_samples], -1.0, 1.0)
+        result = np.clip(y_out[:, :out_samples].T, -1.0, 1.0)
         stats = {
             "env_model_idx": float(model_idx),
             "env_pred_mean_db": float(np.mean(pred_env_db)),

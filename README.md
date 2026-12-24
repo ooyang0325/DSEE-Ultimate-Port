@@ -18,7 +18,9 @@ Clean-room reverse engineering documentation, binary format parsers (topology/me
   - `ort_backend.py` — Standard ONNX opset-17 graph exporter & ONNX Runtime backend (**Apple CoreML GPU/ANE**, **Windows DirectML**, **TensorRT/CUDA**, **ROCm**, **OpenVINO**, **QNN**, **NNAPI**) + macOS/iOS `.mlpackage` CoreML export helper
   - `mlx_backend.py` — Apple Silicon **MLX** unified-memory GPU backend (macOS)
   - `drx_srdn.py` — STFT-domain SRDN DenseNet engine loading all 426,576 bytes of `Drangepara*.bin`
-  - `dsx_v2.py` — DSX v2 subband analysis, AI envelope + High-Pow inference, spectral excitation, and 48/96/192 kHz synthesis
+  - `dsx_filters.py` — Clean-room Sony-spec time-domain FIR filterbanks (16-band 41-tap cosine-modulated QMF, polyphase interpolation FIR, 4-band whitening bank, 4-band 24–48 kHz Hi-Res up-conversion FIR, vectorized Sony LCG PRNG)
+  - `dsx_v2.py` — 1:1 time-domain DSX v2 pipeline (CMFB analysis, libnn AI inference, cosine-modulated baseband restoration, polyphase upsampling, and 4× whitened Hi-Res synthesis)
+  - `weight_selector.py` — Automatic format/codec/bitrate/sample-rate weight selector matching `SonyDseeHx` rules
   - `cli.py` — Offline WAV-to-WAV processor, `--list-backends`, and `--export-onnx-dir`
 - `metal/dsee_kernels.metal` — Clean-room Apple Metal Shading Language (MSL) compute shaders for native **iOS / macOS** GPU integration
 

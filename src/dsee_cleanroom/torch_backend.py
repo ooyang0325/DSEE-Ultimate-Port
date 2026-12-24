@@ -7,6 +7,14 @@ import torch
 import torch.nn.functional as F
 
 from .drx_srdn import SrdnWeights, build_band_matrices
+from .dsx_filters import (
+    build_16band_cmfb_filters,
+    build_hr_decim4_whitening_bank,
+    build_hr_upcon_4band_bank,
+    build_polyphase_interp_fir,
+    polyphase_decompose_1d,
+    sony_lcg_noise,
+)
 from .libnn import (
     CReLULayer,
     ConvolutionLayer,
@@ -292,7 +300,11 @@ class TorchDrxSrdnEngine:
 
 
 class TorchDsxV2Engine:
-    """100% device-resident DSX v2 STFT + libnn AI + spectral excitation + ISTFT engine."""
+    """1:1 Time-domain Sony DSX v2 engine on GPU/CPU (CUDA / MPS / XPU / CPU).
+
+    Uses native F.conv1d (16-band CMFB + 4-band whitening) and F.conv_transpose1d
+    (polyphase interpolation + 4-band cosine-modulated Hi-Res up-conversion) with zero STFT.
+    """
 
     def __init__(
         self,
@@ -312,42 +324,67 @@ class TorchDsxV2Engine:
         self.ratio = ratio
         self.cutoff_band = cutoff_band
         self.dsx_mix = float(dsx_mix)
+        self.block_size = 128
 
-        self.n_fft_in = 512
-        self.hop_in = 256
-        self.n_fft_out = self.n_fft_in * ratio
-        self.hop_out = self.hop_in * ratio
-        self.win_in = torch.from_numpy(np.hanning(self.n_fft_in).astype(np.float32)).to(self.device)
-        self.win_out = torch.from_numpy(np.hanning(self.n_fft_out).astype(np.float32)).to(self.device)
-        self.win_out_sq = self.win_out * self.win_out
+        # Pre-upload aligned clean-room Sony-spec time-domain FIR banks (polyphase F.conv1d -> zero wasted zero-mults)
+        cmfb_16 = build_16band_cmfb_filters(41)  # (16, 41)
+        self.cmfb_16 = torch.from_numpy(cmfb_16).unsqueeze(1).to(self.device).contiguous()
+        self.cmfb_16_each = [
+            torch.from_numpy(cmfb_16[i : i + 1].copy()).unsqueeze(1).to(self.device).contiguous()
+            for i in range(16)
+        ]
+
+        if ratio > 1:
+            interp_fir = build_polyphase_interp_fir(ratio)
+            sub_h, c_in = polyphase_decompose_1d(interp_fir, ratio)
+            # F.conv1d computes cross-correlation; flip along tap axis for exact convolution
+            self.interp_poly_w = torch.from_numpy(sub_h[:, ::-1].copy()).unsqueeze(1).to(self.device).contiguous()
+            self.interp_pad_l = c_in
+            self.interp_pad_r = sub_h.shape[1] - 1 - c_in
+
+            wb = build_hr_decim4_whitening_bank(33)
+            self.white_bank = torch.from_numpy(wb).unsqueeze(1).to(self.device).contiguous()
+
+            hr4 = build_hr_upcon_4band_bank(ratio)  # (4, T_hr)
+            up = 4 * ratio
+            # Polyphase bank (out_ch=up, in_ch=4, sub_len) sums all 4 HR bands in ONE conv1d!
+            hr_subs = []
+            hr_c_in = 0
+            for k in range(4):
+                sh, hr_c_in = polyphase_decompose_1d(hr4[k], up)
+                hr_subs.append(sh[:, ::-1].copy())  # (up, sub_len)
+            # Stack to (up, 4, sub_len)
+            hr_poly = np.stack(hr_subs, axis=1)
+            self.hr_poly_w = torch.from_numpy(hr_poly).to(self.device).contiguous()
+            self.hr_pad_l = hr_c_in
+            self.hr_pad_r = hr_poly.shape[2] - 1 - hr_c_in
+        else:
+            self.interp_poly_w = None
+            self.white_bank = None
+            self.hr_poly_w = None
 
     @torch.inference_mode()
     def process_tensor(self, pcm48: torch.Tensor) -> tuple[torch.Tensor, dict[str, float]]:
         n_samples = pcm48.shape[0]
-        bins_per_band = 16
-        n_bands_48k = 16
-        pad_tail = (self.hop_in - (n_samples % self.hop_in)) % self.hop_in + self.n_fft_in
-        x_pad = F.pad(pcm48.transpose(0, 1), (self.hop_in, pad_tail))
+        bs = self.block_size
+        pad_tail = (bs - (n_samples % bs)) % bs
+        x = F.pad(pcm48.transpose(0, 1), (0, pad_tail))  # (2, N_pad)
+        n_pad = x.shape[1]
+        n_blocks = n_pad // bs
 
-        frames = x_pad.unfold(dimension=1, size=self.n_fft_in, step=self.hop_in)
-        n_frames = frames.shape[1]
+        # 1. 16-band time-domain CMFB analysis in ONE GPU conv1d call
+        subbands = F.conv1d(x.unsqueeze(1), self.cmfb_16, padding=20)  # (2, 16, N_pad)
 
-        specs = torch.fft.rfft(frames * self.win_in, dim=-1)
         floor_db = float(self.dsx.env_params[2])
-        win_pow_norm = float(0.5 * self.n_fft_in * torch.sum(self.win_in * self.win_in).item())
-        sp_all16 = specs[:, :, : n_bands_48k * bins_per_band]
-        band_pow16 = (
-            (sp_all16.real.square() + sp_all16.imag.square())
-            .reshape(2, n_frames, n_bands_48k, bins_per_band)
-            .sum(dim=-1)
-            / win_pow_norm
-        )
+        band_pow16 = 2.0 * subbands.reshape(2, 16, n_blocks, bs).square().mean(dim=-1)  # (2, 16, n_blocks)
+        band_pow16 = band_pow16.transpose(1, 2)  # (2, n_blocks, 16)
         band_db16 = torch.clamp(10.0 * torch.log10(band_pow16 + 1e-12), min=floor_db)
         feats_db = band_db16[:, :, :8]
 
+        # 2. libnn Envelope Model & High-Pow Model on GPU
         self.env_runner.reset()
         pred_env_db = self.env_runner.process_tensor(feats_db)
-        if self.dsx.env_delay > 0 and n_frames > self.dsx.env_delay:
+        if self.dsx.env_delay > 0 and n_blocks > self.dsx.env_delay:
             d = self.dsx.env_delay
             pred_env_db = torch.cat([pred_env_db[:, d:, :], pred_env_db[:, -1:, :].expand(-1, d, -1)], dim=1)
 
@@ -356,73 +393,80 @@ class TorchDsxV2Engine:
             self.hp_runner.reset()
             pred_hp_db = self.hp_runner.process_tensor(feats_db)
 
-        sp_out = torch.zeros((2, n_frames, self.n_fft_out // 2 + 1), dtype=specs.dtype, device=self.device)
-        sp_out[:, :, : self.n_fft_in // 2 + 1] = specs * float(self.ratio)
-
-        bin_rms_scale = float(np.sqrt(win_pow_norm / float(bins_per_band)) * self.ratio * self.dsx_mix)
-        ref_band_db = band_db16[:, :, self.cutoff_band - 1 : self.cutoff_band]
+        # 3. Time-domain baseband high-frequency restoration (cutoff_band..15)
+        x_restored = x.clone()
+        ref_band_db = band_db16[:, :, self.cutoff_band - 1]  # (2, n_blocks)
         top_band_db = ref_band_db
+        t_idx = torch.arange(n_pad, dtype=torch.float32, device=self.device)
+        sqrt_half = float(np.sqrt(0.5))
 
         n_pred = pred_env_db.shape[2]
         for k in range(n_pred):
-            target_band = self.cutoff_band + k
-            if target_band >= n_bands_48k:
+            target_b = self.cutoff_band + k
+            if target_b >= 16:
                 break
-            t_lo = target_band * bins_per_band
-            t_hi = t_lo + bins_per_band
-            src_band = max(2, self.cutoff_band - 1 - (k % max(1, self.cutoff_band - 3)))
-            s_lo = src_band * bins_per_band
-            s_hi = s_lo + bins_per_band
-            exc = specs[:, :, s_lo:s_hi]
-            exc_rms = torch.sqrt((exc.real.square() + exc.imag.square()).mean(dim=-1, keepdim=True) + 1e-12)
+            src_b = max(2, self.cutoff_band - 1 - (k % max(1, self.cutoff_band - 3)))
+            df_hz = float(target_b - src_b) * 1500.0
+            carrier = 2.0 * torch.cos(t_idx * (2.0 * float(np.pi) * df_hz / 48_000.0))
+            mod_in = (subbands[:, src_b, :] * carrier.unsqueeze(0)).unsqueeze(1)  # (2, 1, N_pad)
+            exc_b = F.conv1d(mod_in, self.cmfb_16_each[target_b], padding=20).squeeze(1)
 
-            max_allowed_db = torch.clamp(ref_band_db - 1.5 * float(k + 1), max=0.0)
-            target_db = torch.clamp(pred_env_db[:, :, k : k + 1], min=floor_db)
-            target_db = torch.minimum(target_db, max_allowed_db)
+            exc_rms = torch.sqrt(exc_b.reshape(2, n_blocks, bs).square().mean(dim=-1) + 1e-12)
+            cur_rms = torch.sqrt(subbands[:, target_b, :].reshape(2, n_blocks, bs).square().mean(dim=-1) + 1e-12)
+
+            max_allowed_db = torch.clamp(ref_band_db - 2.0 * float(k + 1), max=0.0)
+            target_db = torch.minimum(torch.clamp(pred_env_db[:, :, k], min=floor_db), max_allowed_db)
             top_band_db = target_db
-            target_rms = torch.pow(10.0, target_db / 20.0) * bin_rms_scale
+            target_rms = (sqrt_half * self.dsx_mix) * torch.pow(10.0, target_db / 20.0)
+            gain_blk = torch.clamp(target_rms - cur_rms, min=0.0) / (exc_rms + 1e-7)  # (2, n_blocks)
+            g_smp = F.interpolate(gain_blk.unsqueeze(1), size=n_pad, mode="linear", align_corners=False).squeeze(1)
+            x_restored = x_restored + exc_b * g_smp
 
-            cur_band = sp_out[:, :, t_lo:t_hi]
-            cur_rms = torch.sqrt((cur_band.real.square() + cur_band.imag.square()).mean(dim=-1, keepdim=True) + 1e-12)
-            need = torch.clamp(target_rms - cur_rms, min=0.0)
-            sp_out[:, :, t_lo:t_hi] = cur_band + exc * (need / exc_rms)
+        # 4. Polyphase FIR baseband upsampling via zero-waste polyphase F.conv1d (4x fewer FLOPs!)
+        if self.ratio > 1 and self.interp_poly_w is not None:
+            x_ip = F.pad(x_restored.unsqueeze(1), (self.interp_pad_l, self.interp_pad_r))
+            phases = F.conv1d(x_ip, self.interp_poly_w)  # (2, ratio, N_pad)
+            y_out = phases.transpose(1, 2).reshape(2, n_pad * self.ratio).contiguous()
+        else:
+            y_out = x_restored
 
-        if pred_hp_db is not None and self.ratio > 1:
+        # 5. Time-domain Hi-Res ultrasonic synthesis (24-48 kHz) via single polyphase F.conv1d (16x fewer FLOPs!)
+        if pred_hp_db is not None and self.ratio > 1 and self.white_bank is not None and self.hr_poly_w is not None:
+            w_sub = F.conv1d(x_restored.unsqueeze(1), self.white_bank, padding=16)  # (2, 4, N_pad)
+            w_rms = torch.sqrt(w_sub.reshape(2, 4, n_blocks, bs).square().mean(dim=-1, keepdim=True) + 1e-10)
+            w_flat = (w_sub.reshape(2, 4, n_blocks, bs) / w_rms).reshape(2, 4, n_pad)
+            harm_12k = w_flat.mean(dim=1)[:, ::4]  # (2, n_12k)
+
+            n_12k = harm_12k.shape[1]
+            blk_12k = bs // 4  # 32
+            lcg_12k = torch.from_numpy(sony_lcg_noise(n_12k, seed=1)).to(self.device)
+            gate = (band_db16[:, :, :8].amax(dim=-1) > -86.0).to(torch.float32).unsqueeze(-1)
+            exc_12k = (0.85 * harm_12k.reshape(2, n_blocks, blk_12k) + 0.15 * lcg_12k.reshape(2, n_blocks, blk_12k)) * gate
+            exc_12k = (exc_12k / torch.sqrt(exc_12k.square().mean(dim=-1, keepdim=True) + 1e-10)).reshape(2, n_12k)
+
             hp_offset = float(self.dsx.high_pow_params[0]) if self.dsx.high_pow_params else -9.0
             hp_floor = float(self.dsx.high_pow_params[2]) if self.dsx.high_pow_params else -120.0
-            # Sony 4-band HR ultrasonic filterbank: 4x 6.0 kHz subbands covering 24-48 kHz
-            hr_bins_per_band = bins_per_band * 4  # 64 bins = 6.0 kHz
-            hr_rms_scale = float(np.sqrt(win_pow_norm / float(hr_bins_per_band)) * self.ratio * self.dsx_mix)
-            src_hi_end = min(n_bands_48k, self.cutoff_band) * bins_per_band
-            src_hi_lo = max(2 * bins_per_band, src_hi_end - hr_bins_per_band)
-            src_exc = specs[:, :, src_hi_lo : src_hi_lo + hr_bins_per_band]
-            src_rms = torch.sqrt((src_exc.real.square() + src_exc.imag.square()).mean(dim=-1, keepdim=True) + 1e-12)
-
             uhf_preds = [
-                pred_hp_db[:, :, 1:2],
-                pred_hp_db[:, :, 2:3],
-                pred_hp_db[:, :, 2:3] - 6.0,
-                pred_hp_db[:, :, 2:3] - 14.0,
+                pred_hp_db[:, :, 1],
+                pred_hp_db[:, :, 2],
+                pred_hp_db[:, :, 2] - 7.0,
+                pred_hp_db[:, :, 2] - 16.0,
             ]
-            base_bin = n_bands_48k * bins_per_band
+            gains_4 = []
             for k, uhf_db in enumerate(uhf_preds):
-                t_lo = base_bin + k * hr_bins_per_band
-                t_hi = t_lo + hr_bins_per_band
-                if t_hi > sp_out.shape[2]:
-                    break
-                tilt_db = torch.linspace(0.0, -4.5 if k < 3 else -18.0, hr_bins_per_band, device=self.device)
-                tilt_lin = torch.pow(10.0, tilt_db / 20.0).view(1, 1, -1)
-                max_uhf_db = torch.clamp(top_band_db - 4.5 * float(k + 1) + 6.0, max=-24.0)
-                target_db = torch.clamp(uhf_db + hp_offset, min=hp_floor)
-                target_db = torch.minimum(target_db, max_uhf_db)
-                target_rms = torch.pow(10.0, target_db / 20.0) * hr_rms_scale
-                sp_out[:, :, t_lo:t_hi] = src_exc * (target_rms / src_rms) * tilt_lin
+                max_uhf_db = torch.clamp(top_band_db - 5.5 * float(k + 1) + 4.0, max=-18.0)
+                target_db = torch.minimum(torch.clamp(uhf_db + hp_offset, min=hp_floor), max_uhf_db)
+                gains_4.append((sqrt_half * self.dsx_mix) * torch.pow(10.0, target_db / 20.0))
+            g4_blk = torch.stack(gains_4, dim=1)  # (2, 4, n_blocks)
+            g4_12k = F.interpolate(g4_blk, size=n_12k, mode="linear", align_corners=False)  # (2, 4, n_12k)
+            exc_4band = exc_12k.unsqueeze(1) * g4_12k  # (2, 4, n_12k)
 
-        recon = torch.fft.irfft(sp_out, n=self.n_fft_out, dim=-1) * self.win_out
-        out_len = (n_frames - 1) * self.hop_out + self.n_fft_out
-        y_out = _overlap_add_50pct_torch(recon, self.win_out_sq, self.hop_out, out_len)
+            hr_in = F.pad(exc_4band, (self.hr_pad_l, self.hr_pad_r))
+            uhf_phases = F.conv1d(hr_in, self.hr_poly_w)  # (2, up, n_12k)
+            y_out = y_out + uhf_phases.transpose(1, 2).reshape(2, n_pad * self.ratio)
+
         out_samples = n_samples * self.ratio
-        result = torch.clamp(y_out[self.hop_out : self.hop_out + out_samples], -1.0, 1.0)
+        result = torch.clamp(y_out[:, :out_samples].transpose(0, 1), -1.0, 1.0)
         stats = {
             "env_model_idx": float(self.cutoff_band - 8),
             "env_pred_mean_db": float(pred_env_db.mean().item()),
