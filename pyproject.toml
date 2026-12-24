@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dsee-ultimate-port"
+version = "0.2.0"
+description = "Clean-room reverse-engineered Sony DSEE Ultimate (1:1 Time-Domain DSX v2 + DRX/SRDN) CLI & Batch Studio GUI"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+gui = [
+    "PySide6>=6.7",
+    "av>=12.0",
+    "soundfile>=0.12",
+    "mutagen>=1.47",
+    "matplotlib>=3.8",
+    "onnx>=1.15",
+]
+directml = ["onnxruntime-directml>=1.18"]
+ort = ["onnxruntime>=1.18"]
+torch = ["torch>=2.2"]
+packaging = ["pyinstaller>=6.10"]
+
+[project.scripts]
+dsee-cli = "dsee_cleanroom.cli:main"
+dsee-gui = "dsee_cleanroom.gui.main_window:launch_gui"
+
+[tool.setuptools.packages.find]
+where = ["src"]

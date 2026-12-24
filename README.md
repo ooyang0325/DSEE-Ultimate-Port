@@ -21,7 +21,13 @@ Clean-room reverse engineering documentation, binary format parsers (topology/me
   - `dsx_filters.py` — Clean-room Sony-spec time-domain FIR filterbanks (16-band 41-tap cosine-modulated QMF, polyphase interpolation FIR, 4-band whitening bank, 4-band 24–48 kHz Hi-Res up-conversion FIR, vectorized Sony LCG PRNG)
   - `dsx_v2.py` — 1:1 time-domain DSX v2 pipeline (CMFB analysis, libnn AI inference, cosine-modulated baseband restoration, polyphase upsampling, and 4× whitened Hi-Res synthesis)
   - `weight_selector.py` — Automatic format/codec/bitrate/sample-rate weight selector matching `SonyDseeHx` rules
+  - `weight_sync.py` — Private GitHub Release weight sync (`gh` CLI / PAT) + embedded SHA-256 verification
+  - `audio_io.py` — Universal audio decoding (`FLAC/WAV/MP3/M4A/AAC/ALAC/Opus/OGG/AIFF` via `PyAV` + `soundfile`), high-precision `44.1 → 48 kHz` resampling, `mutagen` metadata/cover preservation, and hybrid peak guard / soft-knee limiter
+  - `batch_processor.py` — Multi-track batch engine with 30 s seamless overlap-crossfade streaming (`>15 min` tracks), GPU/CPU smart concurrency, presets, sidecar copying, and cached 0–48 kHz Before/After spectrogram + PSD calculation
+  - `gui/` — Cross-platform **PySide6 (Qt6) Batch Studio GUI** (drag-and-drop queue, bilingual `繁體中文 / English`, Dark/Light themes, private weights sync dialog, embedded 0–48 kHz spectrogram/PSD viewer, `QSettings` persistence)
   - `cli.py` — Offline WAV-to-WAV processor, `--list-backends`, and `--export-onnx-dir`
+- `dsee_gui.py` — Top-level GUI launcher & PyInstaller entry point
+- `packaging/build_gui.py` & `.github/workflows/build-gui.yml` — Cross-platform standalone executable builder (`lite` / `full`, `onedir` / `onefile`) for Windows, macOS, and Linux
 - `metal/dsee_kernels.metal` — Clean-room Apple Metal Shading Language (MSL) compute shaders for native **iOS / macOS** GPU integration
 
 ## Cross-Platform Hardware Acceleration Support
@@ -56,10 +62,20 @@ python tools\verify_vendor_assets.py "vendor"
 # Inspect dsx_param_file.bin topology (no weights dumped)
 python tools\parse_dsx_params.py "C:\path\to\xperia10iv\dsx_param_file.bin"
 
-# Run Clean-Room tests & real-weight 192 kHz experiment
-python -m unittest tests\test_cleanroom.py -v
+# Run all unit & headless GUI tests
+$env:QT_QPA_PLATFORM = "offscreen"
+python -m unittest discover -s tests -v
 
-# Process a 48 kHz WAV file to 192 kHz PCM32 WAV (auto-selecting weight by format/codec/bitrate)
+# Launch the cross-platform Batch Studio GUI from source (uses full PyTorch GPU if installed, e.g. Intel XPU / CUDA / MPS)
+python dsee_gui.py
+
+# Build a standalone cross-platform executable (Windows .exe / macOS .app / Linux)
+#   lite: PySide6 + PyAV + soundfile + mutagen + matplotlib + ONNX Runtime (DirectML/CoreML) + NumPy
+#   full: includes PyTorch GPU/CPU (Intel XPU / CUDA / Apple MPS)
+python packaging\build_gui.py --profile lite --mode onedir --clean
+python packaging\build_gui.py --profile full --mode onedir --clean
+
+# Process a 48 kHz WAV file via CLI (auto-selecting weight by format/codec/bitrate)
 $env:PYTHONPATH = "src"
 python -m dsee_cleanroom.cli --weights-dir vendor --codec aac --bitrate 128000 --input in_48k.wav --output out_192k.wav --output-rate 192000
 ```

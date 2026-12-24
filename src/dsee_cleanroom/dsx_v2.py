@@ -33,6 +33,7 @@ class DseeConfig:
     drx_strength: float = 1.0
     dsx_mix: float = 1.0
     backend: str = "auto"  # 'auto', 'cuda', 'mps', 'xpu', 'mlx', 'directml', 'coreml', 'rocm', 'numpy', ...
+    clip_output: bool = True
 
 
 def _wrap_libnn_model(model: SequentialModel, accel: AcceleratorInfo):
@@ -91,6 +92,7 @@ class DseeUltimatePipeline:
                 ratio=self.config.output_rate // self.config.input_rate,
                 cutoff_band=self.config.cutoff_band,
                 dsx_mix=self.config.dsx_mix,
+                clip_output=self.config.clip_output,
             )
 
         self.drx = None
@@ -232,7 +234,8 @@ class DseeUltimatePipeline:
                 y_out += np_polyphase_upcon(band_in, hr_bank_4[k], up)
 
         out_samples = n_samples * ratio
-        result = np.clip(y_out[:, :out_samples].T, -1.0, 1.0)
+        out_t = y_out[:, :out_samples].T
+        result = np.clip(out_t, -1.0, 1.0) if self.config.clip_output else out_t.copy()
         stats = {
             "env_model_idx": float(model_idx),
             "env_pred_mean_db": float(np.mean(pred_env_db)),

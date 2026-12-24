@@ -316,6 +316,7 @@ class TorchDsxV2Engine:
         ratio: int,
         cutoff_band: int,
         dsx_mix: float,
+        clip_output: bool = True,
     ) -> None:
         self.dsx = dsx
         self.env_runner = env_runner
@@ -324,6 +325,7 @@ class TorchDsxV2Engine:
         self.ratio = ratio
         self.cutoff_band = cutoff_band
         self.dsx_mix = float(dsx_mix)
+        self.clip_output = bool(clip_output)
         self.block_size = 128
 
         # Pre-upload aligned clean-room Sony-spec time-domain FIR banks (polyphase F.conv1d -> zero wasted zero-mults)
@@ -466,7 +468,8 @@ class TorchDsxV2Engine:
             y_out = y_out + uhf_phases.transpose(1, 2).reshape(2, n_pad * self.ratio)
 
         out_samples = n_samples * self.ratio
-        result = torch.clamp(y_out[:, :out_samples].transpose(0, 1), -1.0, 1.0)
+        out_t = y_out[:, :out_samples].transpose(0, 1)
+        result = torch.clamp(out_t, -1.0, 1.0) if self.clip_output else out_t.contiguous()
         stats = {
             "env_model_idx": float(self.cutoff_band - 8),
             "env_pred_mean_db": float(pred_env_db.mean().item()),

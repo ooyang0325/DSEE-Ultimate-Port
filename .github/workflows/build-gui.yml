@@ -1,0 +1,85 @@
+name: Build Cross-Platform DSEE Studio GUI
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Build profile (lite = ORT+NumPy, full = +PyTorch)"
+        required: true
+        default: "lite"
+        type: choice
+        options:
+          - lite
+          - full
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    name: Build ${{ matrix.os }} (${{ inputs.profile || 'lite' }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_suffix: windows-x64
+            ort_pkg: onnxruntime-directml
+          - os: macos-latest
+            artifact_suffix: macos-arm64
+            ort_pkg: onnxruntime
+          - os: ubuntu-latest
+            artifact_suffix: linux-x64
+            ort_pkg: onnxruntime
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux Qt runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libxcb-cursor0 libsndfile1
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[gui,packaging]" ${{ matrix.ort_pkg }}
+          if [ "${{ inputs.profile || 'lite' }}" = "full" ]; then
+            python -m pip install torch
+          fi
+        shell: bash
+
+      - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s tests -v
+
+      - name: Build standalone executable
+        run: python packaging/build_gui.py --profile ${{ inputs.profile || 'lite' }} --mode onedir --clean
+
+      - name: Smoke-test Windows executable
+        if: runner.os == 'Windows'
+        run: |
+          $exe = Get-ChildItem -Path "dist\DSEE-Ultimate-Studio-*" -Filter "DSEE-Ultimate-Studio-*.exe" | Select-Object -First 1
+          & $exe.FullName --smoke-test
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        run: Compress-Archive -Path "dist\DSEE-Ultimate-Studio-*" -DestinationPath "DSEE-Ultimate-Studio-${{ matrix.artifact_suffix }}.zip"
+
+      - name: Package archive (macOS / Linux)
+        if: runner.os != 'Windows'
+        run: tar -czf "DSEE-Ultimate-Studio-${{ matrix.artifact_suffix }}.tar.gz" -C dist .
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSEE-Ultimate-Studio-${{ matrix.artifact_suffix }}-${{ inputs.profile || 'lite' }}
+          path: DSEE-Ultimate-Studio-${{ matrix.artifact_suffix }}.*
