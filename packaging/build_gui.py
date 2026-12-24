@@ -234,12 +234,17 @@ def main(argv: list[str] | None = None) -> int:
         return res.returncode
 
     out_dir = ROOT / "dist" / f"{APP_NAME}-{args.profile}"
-    if args.mode == "onedir" and out_dir.is_dir():
-        freed_mb = prune_unused_qt_files(out_dir)
-        total_mb = sum(f.stat().st_size for f in out_dir.rglob("*") if f.is_file()) / (1024.0 * 1024.0)
-        print(f"[slim] Pruned {freed_mb:.1f} MB of unused Qt6 files -> final bundle size: {total_mb:.1f} MB")
+    app_bundle = ROOT / "dist" / f"{APP_NAME}-{args.profile}.app"
+    if args.mode == "onedir":
+        targets = [p for p in (out_dir, app_bundle) if p.is_dir()]
+        for tgt in targets:
+            freed_mb = prune_unused_qt_files(tgt)
+            if platform.system() == "Darwin" and tgt.suffix == ".app":
+                subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(tgt)], check=False)
+            total_mb = sum(f.stat().st_size for f in tgt.rglob("*") if f.is_file()) / (1024.0 * 1024.0)
+            print(f"[slim] {tgt.name}: pruned {freed_mb:.1f} MB -> final size: {total_mb:.1f} MB")
 
-    print(f"\n[build] SUCCESS -> {out_dir}")
+    print(f"\n[build] SUCCESS -> {app_bundle if app_bundle.is_dir() else out_dir}")
     return 0
 
 
