@@ -20,8 +20,6 @@ _SRC = Path(__file__).resolve().parent / "src"
 if _SRC.is_dir() and str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-os.environ.setdefault("MPLBACKEND", "QtAgg")
-
 from dsee_cleanroom.gui.main_window import configure_sharp_app_font, enable_hidpi_sharp_text, launch_gui
 
 
@@ -31,7 +29,6 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         enable_hidpi_sharp_text()
         import av
-        import matplotlib
         import mutagen
         import soundfile
         from PySide6.QtWidgets import QApplication

@@ -337,7 +337,8 @@ class DseeMainWindow(QMainWindow):
         # Compact preset segmented switcher (32px height -> 10px vertical breathing room in 52px TopBar)
         self.preset_seg = SegmentedControl(
             [
-                ("192k FLAC", "hires_192_flac"),
+                ("192k FLAC 32", "hires_192_flac32"),
+                ("192k FLAC 24", "hires_192_flac"),
                 ("96k FLAC", "balanced_96_flac"),
                 ("192k WAV", "master_192_wav32"),
             ]
@@ -562,8 +563,10 @@ class DseeMainWindow(QMainWindow):
         self.rate_seg = SegmentedControl([("48k", 48_000), ("96k", 96_000), ("192k", 192_000)])
         self.rate_seg.set_current_data(192_000)
 
-        self.format_seg = SegmentedControl([("FLAC 24", "flac_24"), ("WAV 32", "wav_32"), ("WAV 24", "wav_24")])
-        self.format_seg.set_current_data("flac_24")
+        self.format_seg = SegmentedControl(
+            [("FLAC 32", "flac_32"), ("FLAC 24", "flac_24"), ("WAV 32", "wav_32"), ("WAV 24", "wav_24")]
+        )
+        self.format_seg.set_current_data("flac_32")
 
         self.out_mode_seg = SegmentedControl([("鏡像目錄", "mirror_dir"), ("原資料夾", "alongside")])
         self.out_mode_seg.set_current_data("mirror_dir")
@@ -816,7 +819,7 @@ class DseeMainWindow(QMainWindow):
         self.theme_btn.setToolTip(t("tip_theme"))
         self.weights_btn.setToolTip(t("tip_weights"))
 
-        self.preset_seg.set_labels([t("preset_192_flac"), t("preset_96_flac"), t("preset_192_wav")])
+        self.preset_seg.set_labels(["192k FLAC 32", "192k FLAC 24", "96k FLAC", "192k WAV"])
 
         self.add_files_btn.setText(t("add_files"))
         self.add_files_btn.setToolTip(t("tip_add_files"))
@@ -1016,7 +1019,9 @@ class DseeMainWindow(QMainWindow):
     def _sync_preset_from_controls(self) -> None:
         rate = int(self.rate_seg.current_data())
         fmt = str(self.format_seg.current_data())
-        if rate == 192_000 and fmt == "flac_24":
+        if rate == 192_000 and fmt == "flac_32":
+            self.preset_seg.set_current_data("hires_192_flac32")
+        elif rate == 192_000 and fmt == "flac_24":
             self.preset_seg.set_current_data("hires_192_flac")
         elif rate == 96_000 and fmt == "flac_24":
             self.preset_seg.set_current_data("balanced_96_flac")

@@ -117,6 +117,17 @@ class TestAudioIoAndMetadata(unittest.TestCase):
             self.assertEqual(f_dst.pictures[0].data, b"\x89PNG\r\n\x1a\nFAKE_COVER_BYTES")
             self.assertIn("DSEE Ultimate", f_dst["encoder"][0])
 
+            dst_flac32 = tdp / "dst32.flac"
+            with AtomicAudioWriter(dst_flac32, 192_000, "flac_32") as w:
+                w.write(_make_sine(192_000, 0.2))
+                w.commit()
+            self.assertTrue(copy_audio_metadata(src, dst_flac32, output_rate=192_000))
+            f32 = FLAC(str(dst_flac32))
+            self.assertEqual(f32.info.bits_per_sample, 32)
+            self.assertEqual(f32.info.sample_rate, 192_000)
+            self.assertEqual(f32["title"], ["Midnight Test"])
+            self.assertEqual(len(f32.pictures), 1)
+
             dst_wav = tdp / "dst.wav"
             with AtomicAudioWriter(dst_wav, 192_000, "wav_32") as w:
                 w.write(_make_sine(192_000, 0.2))
@@ -213,7 +224,6 @@ class TestBatchProcessorAndStreaming(unittest.TestCase):
 class TestHeadlessPySide6Gui(unittest.TestCase):
     def test_main_window_and_dialogs_smoke(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        os.environ.setdefault("MPLBACKEND", "QtAgg")
         from PySide6.QtWidgets import QApplication
 
         from dsee_cleanroom.gui.main_window import DseeMainWindow

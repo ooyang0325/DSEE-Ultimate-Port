@@ -4,12 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: "Build profile (lite = ORT+NumPy, full = +PyTorch)"
+        description: "Build profile (lite = slim multi-core NumPy, directml = +ORT GPU, full = +PyTorch)"
         required: true
         default: "lite"
         type: choice
         options:
           - lite
+          - directml
           - full
   push:
     tags:

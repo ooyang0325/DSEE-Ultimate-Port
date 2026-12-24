@@ -276,14 +276,17 @@ class WeightsSyncDialog(QDialog):
         if self.ignore_env_switch.isChecked():
             env.pop("GH_TOKEN", None)
             env.pop("GITHUB_TOKEN", None)
+        cmd = [gh, "auth", "login", "-h", "github.com", "--web", "--git-protocol", "https", "--scopes", "repo"]
         self.log_box.appendPlainText("Launching `gh auth login --web`...\n")
         if os.name == "nt":
+            # Launch gh.exe directly in a new console window — avoids cmd.exe /c start quote mangling
             subprocess.Popen(
-                ["cmd.exe", "/c", "start", "cmd", "/k", f'"{gh}" auth login --web --git-protocol https --scopes repo'],
+                cmd,
                 env=env,
+                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010),
             )
         else:
-            subprocess.Popen([gh, "auth", "login", "--web", "--git-protocol", "https", "--scopes", "repo"], env=env)
+            subprocess.Popen(cmd, env=env)
 
     def _start_sync(self) -> None:
         if self._worker is not None and self._worker.isRunning():

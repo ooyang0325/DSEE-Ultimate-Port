@@ -18,11 +18,9 @@ gui = [
     "av>=12.0",
     "soundfile>=0.12",
     "mutagen>=1.47",
-    "matplotlib>=3.8",
-    "onnx>=1.15",
 ]
-directml = ["onnxruntime-directml>=1.18"]
-ort = ["onnxruntime>=1.18"]
+directml = ["onnxruntime-directml>=1.18", "onnx>=1.15"]
+ort = ["onnxruntime>=1.18", "onnx>=1.15"]
 torch = ["torch>=2.2"]
 packaging = ["pyinstaller>=6.10"]
 

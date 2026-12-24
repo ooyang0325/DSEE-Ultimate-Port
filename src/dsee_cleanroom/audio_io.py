@@ -41,7 +41,8 @@ SUPPORTED_AUDIO_EXTS: frozenset[str] = frozenset(
 SIDECAR_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp", ".lrc", ".txt", ".cue"})
 
 OUTPUT_FORMATS: dict[str, tuple[str, str, str]] = {
-    # key -> (file extension, soundfile format, soundfile subtype)
+    # key -> (file extension, backend format, subtype)
+    "flac_32": (".flac", "AV_FLAC_32", "s32"),
     "flac_24": (".flac", "FLAC", "PCM_24"),
     "wav_32": (".wav", "WAV", "PCM_32"),
     "wav_24": (".wav", "WAV", "PCM_24"),
@@ -424,22 +425,43 @@ def apply_streaming_soft_knee_limiter(
 
 
 class AtomicAudioWriter:
-    """Context-managed streaming writer that writes to a temp file and atomically renames on commit."""
+    """Context-managed streaming writer that writes to a temp file and atomically renames on commit.
+
+    Supports FLAC 32-bit integer (via PyAV/FFmpeg FLAC 1.4+ s32), FLAC 24-bit, WAV 32-bit, WAV 24-bit.
+    """
 
     def __init__(self, target_path: str | Path, sample_rate: int, output_format: str = "flac_24") -> None:
         if output_format not in OUTPUT_FORMATS:
             raise ValueError(f"Unsupported output_format: {output_format}")
         self.target_path = Path(target_path)
         self.sample_rate = int(sample_rate)
+        self.output_format = output_format
         self.ext, self.sf_format, self.sf_subtype = OUTPUT_FORMATS[output_format]
         self.tmp_path = self.target_path.with_name(f".{self.target_path.stem}.dsee_tmp{self.ext}")
         self._sf = None
+        self._av_container = None
+        self._av_stream = None
         self._committed = False
 
     def __enter__(self) -> AtomicAudioWriter:
+        self.target_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.sf_format == "AV_FLAC_32":
+            import av
+
+            self._av_container = av.open(str(self.tmp_path), mode="w", format="flac")
+            st = self._av_container.add_stream(
+                "flac",
+                rate=self.sample_rate,
+                options={"strict": "experimental"},
+            )
+            st.codec_context.layout = "stereo"
+            st.codec_context.format = "s32"
+            st.codec_context.bits_per_raw_sample = 32
+            self._av_stream = st
+            return self
+
         import soundfile as sf
 
-        self.target_path.parent.mkdir(parents=True, exist_ok=True)
         self._sf = sf.SoundFile(
             str(self.tmp_path),
             mode="w",
@@ -451,11 +473,35 @@ class AtomicAudioWriter:
         return self
 
     def write(self, pcm_f32: np.ndarray) -> None:
+        arr = np.asarray(pcm_f32, dtype=np.float32)
+        if arr.shape[0] == 0:
+            return
+        if self._av_container is not None and self._av_stream is not None:
+            import av
+
+            clipped = np.clip(arr, -1.0, 1.0)
+            i32 = np.rint(clipped * 2147483647.0).astype(np.int32)
+            # Feed fixed 4096-sample frames so streaming memory stays bounded
+            step = 4096
+            for pos in range(0, i32.shape[0], step):
+                blk = np.ascontiguousarray(i32[pos : pos + step].reshape(1, -1))
+                frame = av.AudioFrame.from_ndarray(blk, format="s32", layout="stereo")
+                frame.sample_rate = self.sample_rate
+                for pkt in self._av_stream.encode(frame):
+                    self._av_container.mux(pkt)
+            return
+
         if self._sf is None:
             raise RuntimeError("Writer is not open")
-        self._sf.write(np.asarray(pcm_f32, dtype=np.float32))
+        self._sf.write(arr)
 
     def commit(self) -> None:
+        if self._av_container is not None and self._av_stream is not None:
+            for pkt in self._av_stream.encode(None):
+                self._av_container.mux(pkt)
+            self._av_container.close()
+            self._av_container = None
+            self._av_stream = None
         if self._sf is not None:
             self._sf.close()
             self._sf = None
@@ -463,6 +509,13 @@ class AtomicAudioWriter:
         self._committed = True
 
     def abort(self) -> None:
+        if self._av_container is not None:
+            try:
+                self._av_container.close()
+            except Exception:
+                pass
+            self._av_container = None
+            self._av_stream = None
         if self._sf is not None:
             try:
                 self._sf.close()

@@ -1,17 +1,267 @@
-"""On-demand cached Before/After 0-48 kHz Spectrogram & PSD comparison widget."""
+"""Zero-matplotlib native PySide6 QPainter/QImage 0-48 kHz Spectrogram & PSD widget."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
 from pathlib import Path
 
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from matplotlib.figure import Figure
-from PySide6.QtCore import Qt, QThread, Signal
+import numpy as np
+from PySide6.QtCore import QRectF, Qt, QThread, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from ..batch_processor import SpectrogramComparison, compute_spectrogram_comparison
 from .i18n import Translator
+from .icons import make_icon
+from .themes import DARK_TOKENS, LIGHT_TOKENS
+
+
+def _build_inferno_lut() -> np.ndarray:
+    """Smooth 256-entry RGB Inferno colormap LUT (pure NumPy, zero matplotlib/PIL)."""
+    stops_x = np.array([0.0, 0.14, 0.30, 0.48, 0.66, 0.84, 1.0], dtype=np.float32)
+    stops_rgb = np.array(
+        [
+            [8, 10, 18],      # deep night floor
+            [36, 14, 72],     # indigo
+            [108, 24, 110],   # magenta
+            [180, 54, 88],    # crimson
+            [232, 112, 42],   # orange
+            [250, 188, 52],   # amber gold
+            [252, 248, 168],  # bright peak
+        ],
+        dtype=np.float32,
+    )
+    grid = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+    lut = np.empty((256, 3), dtype=np.uint8)
+    for c in range(3):
+        lut[:, c] = np.clip(np.interp(grid, stops_x, stops_rgb[:, c]), 0, 255).astype(np.uint8)
+    return lut
+
+
+_INFERNO_LUT = _build_inferno_lut()
+
+
+def _spec_to_qimage(spec_db: np.ndarray, freqs_khz: np.ndarray, *, max_khz: float = 48.0) -> QImage:
+    """Convert (F, T) dB spectrogram into a 0..48 kHz RGB888 QImage (top=48 kHz, bottom=0 kHz)."""
+    vmin, vmax = -125.0, -25.0
+    n_f, n_t = spec_db.shape
+    out_h = 192
+    # Map target rows (0=48 kHz .. out_h-1=0 kHz) to source frequency bins
+    target_f = np.linspace(max_khz, 0.0, out_h, dtype=np.float32)
+    src_max = float(freqs_khz[-1]) if len(freqs_khz) else 24.0
+    idx = np.clip(np.searchsorted(freqs_khz, target_f), 0, max(0, n_f - 1))
+    canvas_db = spec_db[idx, :].copy()
+    canvas_db[target_f > src_max + 0.1] = vmin
+
+    norm = np.clip((canvas_db - vmin) / (vmax - vmin), 0.0, 1.0)
+    lut_idx = (norm * 255.0).astype(np.uint8)
+    rgb = np.ascontiguousarray(_INFERNO_LUT[lut_idx])  # (H, T, 3)
+    h, w, _ = rgb.shape
+    img = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888)
+    return img.copy()
+
+
+class _NativeSpectrumCanvas(QWidget):
+    """Crisp HiDPI QPainter canvas drawing Before/After 0-48 kHz spectrograms & PSD curves."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setMinimumHeight(380)
+        self._comp: SpectrogramComparison | None = None
+        self._before_img: QImage | None = None
+        self._after_img: QImage | None = None
+        self._dark = True
+        self._lbl_before = "Before"
+        self._lbl_after = "DSEE Ultimate"
+        self._lbl_psd = "PSD (0–48 kHz)"
+
+    def set_theme(self, dark: bool) -> None:
+        self._dark = dark
+        self.update()
+
+    def set_labels(self, before: str, after: str, psd: str) -> None:
+        self._lbl_before = before
+        self._lbl_after = after
+        self._lbl_psd = psd
+        self.update()
+
+    def set_comparison(self, comp: SpectrogramComparison | None) -> None:
+        self._comp = comp
+        if comp is not None:
+            self._before_img = _spec_to_qimage(comp.in_spec_db, comp.in_freqs_khz)
+            self._after_img = _spec_to_qimage(comp.out_spec_db, comp.out_freqs_khz)
+        else:
+            self._before_img = None
+            self._after_img = None
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        tk = DARK_TOKENS if self._dark else LIGHT_TOKENS
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.fillRect(self.rect(), QColor(tk.paper_2))
+
+        if self._comp is None or self._before_img is None or self._after_img is None:
+            p.end()
+            return
+
+        w = float(self.width())
+        h = float(self.height())
+        pad_l = 34.0
+        pad_r = 8.0
+        gap = 24.0
+        plot_w = max(60.0, w - pad_l - pad_r)
+        panel_h = max(60.0, (h - 22.0 - 2.0 * gap - 18.0) / 3.0)
+
+        title_font = QFont(self.font())
+        title_font.setPointSizeF(8.5)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        axis_font = QFont(self.font())
+        axis_font.setPointSizeF(7.5)
+
+        y0 = 16.0
+        self._draw_spec_panel(
+            p,
+            QRectF(pad_l, y0, plot_w, panel_h),
+            self._before_img,
+            f"{self._lbl_before} · {self._comp.in_sr / 1000:.1f} kHz",
+            tk,
+            title_font,
+            axis_font,
+        )
+        y1 = y0 + panel_h + gap
+        self._draw_spec_panel(
+            p,
+            QRectF(pad_l, y1, plot_w, panel_h),
+            self._after_img,
+            f"{self._lbl_after} · {self._comp.out_sr / 1000:.1f} kHz",
+            tk,
+            title_font,
+            axis_font,
+        )
+        y2 = y1 + panel_h + gap
+        self._draw_psd_panel(
+            p,
+            QRectF(pad_l, y2, plot_w, panel_h),
+            self._comp,
+            tk,
+            title_font,
+            axis_font,
+        )
+        p.end()
+
+    def _draw_spec_panel(
+        self,
+        p: QPainter,
+        rect: QRectF,
+        img: QImage,
+        title: str,
+        tk,
+        title_font: QFont,
+        axis_font: QFont,
+    ) -> None:
+        p.setFont(title_font)
+        p.setPen(QColor(tk.ink))
+        p.drawText(QRectF(rect.left(), rect.top() - 16.0, rect.width(), 14.0), Qt.AlignmentFlag.AlignLeft, title)
+
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 8.0, 8.0)
+        p.save()
+        p.setClipPath(clip)
+        p.drawImage(rect, img)
+
+        # Dashed 20 kHz & 24 kHz reference lines
+        for khz, col in ((20.0, tk.accent), (24.0, tk.ok)):
+            y_line = rect.bottom() - (khz / 48.0) * rect.height()
+            pen = QPen(QColor(col), 1.0, Qt.PenStyle.DashLine)
+            pen.setDashPattern([4.0, 4.0])
+            p.setPen(pen)
+            p.drawLine(int(rect.left()), int(y_line), int(rect.right()), int(y_line))
+        p.restore()
+
+        p.setPen(QPen(QColor(tk.rule), 1.0))
+        p.drawRoundedRect(rect, 8.0, 8.0)
+
+        # Y-axis kHz labels
+        p.setFont(axis_font)
+        p.setPen(QColor(tk.muted))
+        for khz in (0, 24, 48):
+            y_pos = rect.bottom() - (khz / 48.0) * rect.height()
+            p.drawText(
+                QRectF(0.0, y_pos - 6.0, rect.left() - 5.0, 12.0),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{khz}k",
+            )
+
+    def _draw_psd_panel(
+        self,
+        p: QPainter,
+        rect: QRectF,
+        comp: SpectrogramComparison,
+        tk,
+        title_font: QFont,
+        axis_font: QFont,
+    ) -> None:
+        p.setFont(title_font)
+        p.setPen(QColor(tk.ink))
+        p.drawText(QRectF(rect.left(), rect.top() - 16.0, rect.width(), 14.0), Qt.AlignmentFlag.AlignLeft, self._lbl_psd)
+
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 8.0, 8.0)
+        p.save()
+        p.setClipPath(clip)
+        p.fillRect(rect, QColor(tk.paper))
+
+        db_min, db_max = -145.0, -15.0
+        # Gridlines
+        p.setPen(QPen(QColor(tk.rule), 0.8))
+        for khz in (12, 24, 36):
+            x = rect.left() + (khz / 48.0) * rect.width()
+            p.drawLine(int(x), int(rect.top()), int(x), int(rect.bottom()))
+        for db in (-120, -80, -40):
+            y = rect.bottom() - ((db - db_min) / (db_max - db_min)) * rect.height()
+            p.drawLine(int(rect.left()), int(y), int(rect.right()), int(y))
+
+        def _plot_curve(freqs: np.ndarray, psd: np.ndarray, color: str, width: float) -> None:
+            if len(freqs) < 2:
+                return
+            # Subsample to ~240 points for crisp smooth rendering
+            step = max(1, len(freqs) // 240)
+            fs = freqs[::step]
+            ys = np.clip(psd[::step], db_min, db_max)
+            path = QPainterPath()
+            for i, (fv, dv) in enumerate(zip(fs, ys)):
+                px = rect.left() + (float(fv) / 48.0) * rect.width()
+                py = rect.bottom() - ((float(dv) - db_min) / (db_max - db_min)) * rect.height()
+                if i == 0:
+                    path.moveTo(px, py)
+                else:
+                    path.lineTo(px, py)
+            p.setPen(QPen(QColor(color), width))
+            p.drawPath(path)
+
+        _plot_curve(comp.in_psd_freqs_khz, comp.in_psd_db, tk.muted, 1.3)
+        _plot_curve(comp.out_psd_freqs_khz, comp.out_psd_db, tk.accent, 1.6)
+        p.restore()
+
+        p.setPen(QPen(QColor(tk.rule), 1.0))
+        p.drawRoundedRect(rect, 8.0, 8.0)
+
+        p.setFont(axis_font)
+        p.setPen(QColor(tk.muted))
+        for db in (-120, -80, -40):
+            y = rect.bottom() - ((db - db_min) / (db_max - db_min)) * rect.height()
+            p.drawText(
+                QRectF(0.0, y - 6.0, rect.left() - 5.0, 12.0),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                f"{db}",
+            )
+        for khz in (0, 12, 24, 36, 48):
+            x = rect.left() + (khz / 48.0) * rect.width()
+            align = Qt.AlignmentFlag.AlignLeft if khz == 0 else (Qt.AlignmentFlag.AlignRight if khz == 48 else Qt.AlignmentFlag.AlignHCenter)
+            rx = x if khz == 0 else (x - 28.0 if khz == 48 else x - 16.0)
+            p.drawText(QRectF(rx, rect.bottom() + 2.0, 32.0, 14.0), align, f"{khz}k")
 
 
 class _SpectrogramWorker(QThread):
@@ -60,8 +310,7 @@ class SpectrogramCompareWidget(QWidget):
         top.addWidget(self.refresh_btn)
         layout.addLayout(top)
 
-        self.figure = Figure(figsize=(5.2, 5.8), dpi=110)
-        self.canvas = FigureCanvasQTAgg(self.figure)
+        self.canvas = _NativeSpectrumCanvas()
         layout.addWidget(self.canvas, 1)
 
         self.stats_label = QLabel("")
@@ -71,24 +320,22 @@ class SpectrogramCompareWidget(QWidget):
         layout.addWidget(self.stats_label)
 
         self.set_theme(dark_mode)
+        self.retranslate()
 
     def set_theme(self, dark_mode: bool) -> None:
-        from .icons import make_icon
-        from .themes import DARK_TOKENS, LIGHT_TOKENS
-
         self.dark_mode = dark_mode
         tk = DARK_TOKENS if dark_mode else LIGHT_TOKENS
         self.refresh_btn.setIcon(make_icon("retry", tk.muted, size=15))
-        if self._current_comp is not None:
-            self._render(self._current_comp)
-        else:
-            self._draw_empty()
+        self.canvas.set_theme(dark_mode)
 
     def retranslate(self) -> None:
         self.refresh_btn.setToolTip(self.tr_i18n.t("spec_recompute"))
-        if self._current_comp is not None:
-            self._render(self._current_comp)
-        elif self._current_paths is None:
+        self.canvas.set_labels(
+            self.tr_i18n.t("spec_before"),
+            self.tr_i18n.t("spec_after"),
+            self.tr_i18n.t("spec_psd_title"),
+        )
+        if self._current_paths is None:
             self.info_label.setText(self.tr_i18n.t("spec_empty"))
 
     def show_track(self, input_path: Path, output_path: Path, *, force: bool = False) -> None:
@@ -98,7 +345,7 @@ class SpectrogramCompareWidget(QWidget):
         if not force and key in self._cache:
             self._cache.move_to_end(key)
             self._current_comp = self._cache[key]
-            self.info_label.setText(f"{input_path.name}  →  {output_path.name}")
+            self.info_label.setText(f"{input_path.name} → {output_path.name}")
             self._render(self._current_comp)
             return
 
@@ -122,78 +369,15 @@ class SpectrogramCompareWidget(QWidget):
             cur_key = f"{self._current_paths[0].resolve()}|{self._current_paths[1].resolve()}"
             if cur_key != key:
                 return
-            self.info_label.setText(f"{self._current_paths[0].name}  →  {self._current_paths[1].name}")
+            self.info_label.setText(f"{self._current_paths[0].name} → {self._current_paths[1].name}")
         self._current_comp = comp
         self._render(comp)
 
     def _on_failed(self, key: str, err: str) -> None:
-        self.info_label.setText(f"Spectrogram error: {err}")
-
-    def _draw_empty(self) -> None:
-        from .themes import DARK_TOKENS, LIGHT_TOKENS
-
-        tk = DARK_TOKENS if self.dark_mode else LIGHT_TOKENS
-        self.figure.clear()
-        self.figure.patch.set_facecolor(tk.paper_2)
-        self.canvas.draw_idle()
+        self.info_label.setText(f"Error: {err}")
 
     def _render(self, comp: SpectrogramComparison) -> None:
-        from .themes import DARK_TOKENS, LIGHT_TOKENS
-
-        tk = DARK_TOKENS if self.dark_mode else LIGHT_TOKENS
-        bg = tk.paper_2
-        ax_bg = tk.paper
-        fg = tk.ink
-        muted = tk.muted
-        grid_c = tk.rule
-        accent = tk.accent
-
-        self.figure.clear()
-        self.figure.patch.set_facecolor(bg)
-        gs = self.figure.add_gridspec(3, 1, height_ratios=[1.0, 1.0, 1.05], hspace=0.45)
-
-        ax1 = self.figure.add_subplot(gs[0])
-        ax2 = self.figure.add_subplot(gs[1])
-        ax3 = self.figure.add_subplot(gs[2])
-
-        vmin, vmax = -125.0, -25.0
-        for ax, t, f, s, title, sr in (
-            (ax1, comp.in_times, comp.in_freqs_khz, comp.in_spec_db, self.tr_i18n.t("spec_before"), comp.in_sr),
-            (ax2, comp.out_times, comp.out_freqs_khz, comp.out_spec_db, self.tr_i18n.t("spec_after"), comp.out_sr),
-        ):
-            ax.set_facecolor(ax_bg)
-            if len(t) > 1 and len(f) > 1:
-                ax.pcolormesh(t, f, s, shading="auto", cmap="inferno", vmin=vmin, vmax=vmax)
-            ax.set_ylim(0.0, 48.0)
-            ax.axhline(20.0, color=accent, ls="--", lw=0.75, alpha=0.7)
-            ax.axhline(24.0, color=tk.ok, ls="--", lw=0.75, alpha=0.7)
-            ax.set_title(f"{title} · {sr / 1000:.1f} kHz", color=fg, fontsize=9.0, pad=4, loc="left")
-            ax.set_ylabel("kHz", color=muted, fontsize=8.0)
-            ax.tick_params(colors=muted, labelsize=7.5)
-            for spine in ax.spines.values():
-                spine.set_color(grid_c)
-
-        ax3.set_facecolor(ax_bg)
-        ax3.plot(comp.in_psd_freqs_khz, comp.in_psd_db, color=muted, lw=1.15, label=f"{comp.in_sr/1000:.1f}k")
-        ax3.plot(comp.out_psd_freqs_khz, comp.out_psd_db, color=accent, lw=1.45, label=f"{comp.out_sr/1000:.1f}k")
-        ax3.axvline(20.0, color=accent, ls=":", lw=0.8, alpha=0.65)
-        ax3.axvline(24.0, color=tk.ok, ls=":", lw=0.8, alpha=0.65)
-        ax3.set_xlim(0.0, 48.0)
-        ax3.set_ylim(-145.0, -15.0)
-        ax3.set_title(self.tr_i18n.t("spec_psd_title"), color=fg, fontsize=9.0, pad=4, loc="left")
-        ax3.set_xlabel("kHz", color=muted, fontsize=8.0)
-        ax3.set_ylabel("dB", color=muted, fontsize=8.0)
-        ax3.grid(True, color=grid_c, alpha=0.5, lw=0.6)
-        ax3.tick_params(colors=muted, labelsize=7.5)
-        for spine in ax3.spines.values():
-            spine.set_color(grid_c)
-        leg = ax3.legend(loc="upper right", fontsize=7.5, frameon=True, facecolor=bg, edgecolor=grid_c)
-        for txt in leg.get_texts():
-            txt.set_color(fg)
-
-        self.figure.subplots_adjust(left=0.12, right=0.97, top=0.94, bottom=0.08)
-        self.canvas.draw_idle()
-
+        self.canvas.set_comparison(comp)
         parts = []
         for label, (v_in, v_out) in comp.band_stats.items():
             s_in = f"{v_in:.1f}" if v_in is not None else "—"
